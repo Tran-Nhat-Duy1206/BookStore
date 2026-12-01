@@ -11,7 +11,7 @@ import {
   evaluateReleaseConfig,
   releaseHost,
   type ReleaseEnvironment,
-} from "../src/server/release-config";
+} from "../src/server/release-config.js";
 
 const entry = fileURLToPath(import.meta.url);
 const projectRoot = fileURLToPath(new URL("../", import.meta.url));
