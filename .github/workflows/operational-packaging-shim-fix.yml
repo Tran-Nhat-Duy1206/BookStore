@@ -1,0 +1,218 @@
+name: Operational packaging shim-fix evidence
+
+on:
+  push:
+    branches: [experiment/operational-packaging-shim-fix]
+
+permissions:
+  contents: read
+
+jobs:
+  isolated-package:
+    if: >-
+      ${{ github.repository == 'Tran-Nhat-Duy1206/BookStore' &&
+          github.ref == 'refs/heads/experiment/operational-packaging-shim-fix' &&
+          github.event.created == true && github.event.deleted == false &&
+          github.event.forced == false && github.run_attempt == '1' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CI: "true"
+      DATA_SOURCE: fixture
+      NEXT_TELEMETRY_DISABLED: "1"
+      DATABASE_URL: ""
+      TEST_DATABASE_URL: ""
+      BOOKSTORE_LOCAL_DB_READS: ""
+      APP_SHA: 0ebcdbb99bad481eb0b5c0376733dd1f92428331
+      EXPERIMENT_SHA: ${{ github.sha }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Verify GitHub-hosted Linux and start the time budget
+        id: hosted
+        timeout-minutes: 1
+        run: |
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$RUNNER_OS" = Linux
+          printf 'started=%s\n' "$(date +%s)" >> "$GITHUB_OUTPUT"
+      - name: Check out the experiment push
+        id: experiment
+        timeout-minutes: 1
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          path: experiment
+          persist-credentials: false
+      - name: Check out the pinned application separately
+        id: application
+        timeout-minutes: 1
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ env.APP_SHA }}
+          path: app
+          persist-credentials: false
+      - name: Verify revisions and stage only the external harness
+        id: prepare
+        timeout-minutes: 1
+        run: |
+          test "$(git -C experiment rev-parse --verify HEAD)" = "$EXPERIMENT_SHA"
+          test "$(git -C app rev-parse --verify HEAD)" = "$APP_SHA"
+          test -z "$(git -C app status --porcelain)"
+          umask 077
+          destination="$RUNNER_TEMP/operational-packaging-shim-fix"
+          mkdir "$destination"
+          source=experiment/experiments/operational-packaging-shim-fix/operational-packaging-linux.mjs
+          test -f "$source" && test ! -L "$source"
+          install -m 0600 -- "$source" "$destination/operational-packaging-linux.mjs"
+      - name: Set up pinned pnpm
+        id: pnpm
+        timeout-minutes: 1
+        uses: pnpm/action-setup@9bbca1e9dc2902adb87e8780fe5c98796985a62d # v6.1.1
+        with:
+          version: 11.7.0
+          run_install: false
+          package_json_file: app/package.json
+      - name: Set up pinned Node.js
+        id: node
+        timeout-minutes: 1
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 24.19.0
+          package-manager-cache: false
+      - name: Install the frozen application dependencies
+        id: dependencies
+        working-directory: app
+        timeout-minutes: 4
+        run: pnpm install --frozen-lockfile --store-dir "$RUNNER_TEMP/operational-packaging-shim-fix/build-store" >/dev/null 2>&1
+      - name: Run only the focused package tests
+        id: focused
+        working-directory: app
+        timeout-minutes: 2
+        run: pnpm exec vitest run tests/unit/release-package.test.ts >/dev/null 2>&1
+      - name: Build the fixture storefront
+        id: build
+        working-directory: app
+        timeout-minutes: 4
+        run: pnpm build >/dev/null 2>&1
+      - name: Install pinned Playwright Chromium and its OS requirements
+        id: chromium
+        working-directory: app
+        timeout-minutes: 4
+        run: |
+          export PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/operational-packaging-shim-fix/chromium-cache"
+          timeout --kill-after=10s 210s pnpm exec playwright install --with-deps --only-shell chromium >/dev/null 2>&1
+      - name: Build, verify, relocate and test the package
+        id: harness
+        working-directory: app
+        timeout-minutes: 15
+        env:
+          STARTED: ${{ steps.hosted.outputs.started }}
+        run: |
+          [[ "$STARTED" =~ ^[0-9]+$ ]]
+          # Leave time to terminate owned children and stage the receipt.
+          remaining=$((26 * 60 - ($(date +%s) - STARTED) - 60))
+          if (( remaining <= 0 )); then
+            echo 'No harness time remains within the job budget.'
+            exit 1
+          fi
+          if (( remaining > 13 * 60 )); then remaining=$((13 * 60)); fi
+          timeout --foreground --signal=TERM --kill-after=60s "${remaining}s" env -i \
+            PATH="$PATH" HOME="$HOME" RUNNER_TEMP="$RUNNER_TEMP" TMPDIR="$RUNNER_TEMP" \
+            GITHUB_ACTIONS=true RUNNER_OS="$RUNNER_OS" RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" \
+            DATA_SOURCE=fixture CI=true NEXT_TELEMETRY_DISABLED=1 \
+            PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/operational-packaging-shim-fix/chromium-cache" \
+            APP_SHA="$APP_SHA" EXPERIMENT_SHA="$EXPERIMENT_SHA" \
+            EVIDENCE_DIR="$RUNNER_TEMP/operational-packaging-shim-fix/evidence" \
+            node "$RUNNER_TEMP/operational-packaging-shim-fix/operational-packaging-linux.mjs"
+      - name: Stage only bounded, sanitized JSON evidence and outcomes
+        id: stage
+        if: ${{ always() && !cancelled() }}
+        timeout-minutes: 1
+        env:
+          HOSTED: ${{ steps.hosted.outcome }}
+          EXPERIMENT: ${{ steps.experiment.outcome }}
+          APPLICATION: ${{ steps.application.outcome }}
+          PREPARE: ${{ steps.prepare.outcome }}
+          PNPM: ${{ steps.pnpm.outcome }}
+          NODE: ${{ steps.node.outcome }}
+          DEPENDENCIES: ${{ steps.dependencies.outcome }}
+          FOCUSED: ${{ steps.focused.outcome }}
+          BUILD: ${{ steps.build.outcome }}
+          CHROMIUM: ${{ steps.chromium.outcome }}
+          HARNESS: ${{ steps.harness.outcome }}
+        run: |
+          umask 077
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          from pathlib import Path
+
+          root = Path(os.environ['RUNNER_TEMP']) / 'operational-packaging-shim-fix'
+          root.mkdir(exist_ok=True)
+          if root.is_symlink() or not root.is_dir():
+              raise SystemExit('Invalid evidence root.')
+          upload = root / 'upload'
+          upload.mkdir()
+          source = root / 'evidence'
+          outcomes = ('HOSTED', 'EXPERIMENT', 'APPLICATION', 'PREPARE', 'PNPM', 'NODE',
+                      'DEPENDENCIES', 'FOCUSED', 'BUILD', 'CHROMIUM', 'HARNESS')
+          allowed = {'success', 'failure', 'cancelled', 'skipped'}
+          def outcome(key):
+              value = os.environ.get(key, '')
+              return value if value in allowed else 'not_run'
+
+          receipt = {
+              'appSha': os.environ['APP_SHA'],
+              'experimentSha': os.environ['EXPERIMENT_SHA'],
+              'steps': {key.lower(): outcome(key) for key in outcomes},
+              'files': {},
+          }
+          if not all(re.fullmatch('[0-9a-f]{40}', receipt[key]) for key in ('appSha', 'experimentSha')):
+              raise SystemExit('Unexpected revision format.')
+
+          def invalid_constant(_value):
+              raise ValueError('Non-JSON numeric constant')
+
+          prohibited = re.compile(r'postgres(?:ql)?://|-----BEGIN .*PRIVATE KEY-----|"(?:password|credential|connectionString|storageState|environmentDump|rawLogs|base64)"\s*:', re.I)
+          for name in ('harness-receipt.json', 'package-inventory.json', 'runtime-evidence.json'):
+              path = source / name
+              status = 'missing'
+              if path.exists() or path.is_symlink():
+                  status = 'rejected'
+                  if not source.is_symlink() and not path.is_symlink() and path.is_file():
+                      try:
+                          limit = 16 * 1024 * 1024 if name == 'package-inventory.json' else 128 * 1024
+                          with path.open('rb') as handle:
+                              raw = handle.read(limit + 1)
+                          if len(raw) <= limit:
+                              text = raw.decode('utf-8')
+                              parsed = json.loads(text, parse_constant=invalid_constant)
+                              if isinstance(parsed, dict) and not prohibited.search(text):
+                                  (upload / name).write_bytes(raw)
+                                  status = 'retained'
+                      except (OSError, ValueError, RecursionError):
+                          pass
+              receipt['files'][name] = status
+          (upload / 'workflow-receipt.json').write_text(json.dumps(receipt) + '\n', encoding='utf-8')
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
+              output.write('safe_upload=true\n')
+          if receipt['steps']['harness'] == 'success' and any(x != 'retained' for x in receipt['files'].values()):
+              raise SystemExit('Expected successful package validation evidence is incomplete.')
+          if receipt['steps']['harness'] == 'failure' and receipt['files']['harness-receipt.json'] != 'retained':
+              raise SystemExit('Expected fixed harness failure receipt was unavailable.')
+          PY
+      - name: Upload JSON receipts only, never the package archive
+        if: ${{ always() && !cancelled() && steps.stage.outputs.safe_upload == 'true' }}
+        timeout-minutes: 1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: operational-packaging-shim-fix-evidence
+          path: |
+            ${{ runner.temp }}/operational-packaging-shim-fix/upload/workflow-receipt.json
+            ${{ runner.temp }}/operational-packaging-shim-fix/upload/harness-receipt.json
+            ${{ runner.temp }}/operational-packaging-shim-fix/upload/package-inventory.json
+            ${{ runner.temp }}/operational-packaging-shim-fix/upload/runtime-evidence.json
+          if-no-files-found: error
+          retention-days: 3
