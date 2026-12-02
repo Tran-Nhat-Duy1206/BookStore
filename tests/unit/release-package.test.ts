@@ -1,5 +1,7 @@
 import { createHash } from "node:crypto";
 import {
+  chmod,
+  lstat,
   mkdir,
   mkdtemp,
   readFile,
@@ -8,10 +10,11 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, relative } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   buildInventory,
+  omitVerifiedRuntimeShims,
   parsePackageArgs,
   sha256File,
   stageBuild,
@@ -328,4 +331,376 @@ describe("release package path and integrity helpers", () => {
       );
     });
   });
+});
+
+const virtualStore = "node_modules/.pnpm";
+const playwrightProvider = `${virtualStore}/playwright@1.65.0/node_modules/playwright`;
+const testProvider = `${virtualStore}/@playwright+test@1.65.0/node_modules/@playwright/test`;
+const prismaProvider = `${virtualStore}/prisma@7.10.1/node_modules/prisma`;
+const nextOwner = `${virtualStore}/next@16.4.5/node_modules/next`;
+const clientOwner = `${virtualStore}/@prisma+client@7.10.1/node_modules/@prisma/client`;
+const testedShims = [
+  {
+    path: `${testProvider}/node_modules/.bin/playwright`,
+    target: `${playwrightProvider}/cli.js`,
+  },
+  {
+    path: `${virtualStore}/next@16.4.5/node_modules/.bin/playwright`,
+    target: `${testProvider}/cli.js`,
+  },
+  {
+    path: `${clientOwner}/node_modules/.bin/prisma`,
+    target: `${prismaProvider}/build/index.js`,
+  },
+  {
+    path: `${virtualStore}/node_modules/.bin/playwright`,
+    target: `${playwrightProvider}/cli.js`,
+  },
+  {
+    path: `${virtualStore}/node_modules/.bin/prisma`,
+    target: `${prismaProvider}/build/index.js`,
+  },
+] as const;
+const shimTestSentinels = {
+  [`${playwrightProvider}/cli.js`]: "// inert Playwright CLI\n",
+  [`${testProvider}/cli.js`]: "// inert Playwright test CLI\n",
+  [`${prismaProvider}/build/index.js`]: "// inert Prisma CLI\n",
+  [`${clientOwner}/runtime/client.js`]: "// inert Prisma runtime\n",
+  ".next/server/chunks/generated-prisma-client.js": "// inert emitted client\n",
+  "node_modules/.bin/next": "#!/bin/sh\nexit 1\n",
+};
+
+function slash(path: string) {
+  return path.replaceAll("\\", "/");
+}
+
+// An inert stand-in for pnpm 11.7's five-branch POSIX Node shim. Only file
+// bytes are inspected, never executed; the synthetic provider CLIs are inert.
+function fixtureNodeShim(relativeTarget: string, marker: string) {
+  return [
+    "#!/bin/sh",
+    'basedir=$(dirname "$(echo "$0" | sed -e \'s,\\\\,/,g\')")',
+    'basedir_win="$basedir"',
+    'exe=""',
+    'msys=""',
+    "",
+    "case `uname -a` in",
+    "  *CYGWIN*|*MINGW*|*MSYS*)",
+    "    if command -v cygpath > /dev/null 2>&1; then",
+    '      basedir_win=`cygpath -w "$basedir"`',
+    "    fi",
+    '    exe=".exe"',
+    '    msys="true"',
+    "  ;;",
+    "  *WSL2*)",
+    "    if command -v wslpath > /dev/null 2>&1; then",
+    '      basedir_win="$(wslpath -w "$basedir" 2> /dev/null)"',
+    '      if [ $? -ne 0 ] || [ -z "$basedir_win" ]; then',
+    '        basedir_win="$basedir"',
+    "      else",
+    '        exe=".exe"',
+    "      fi",
+    "    fi",
+    "  ;;",
+    "esac",
+    "",
+    'if [ -n "$exe" ] && [ -x "$basedir/node.exe" ]; then',
+    `  exec "$basedir/node.exe" "$basedir_win/${relativeTarget}" "$@"`,
+    'elif [ -x "$basedir/node" ]; then',
+    `  exec "$basedir/node" "$basedir/${relativeTarget}" "$@"`,
+    "elif command -v node >/dev/null 2>&1; then",
+    `  exec node "$basedir/${relativeTarget}" "$@"`,
+    'elif [ -n "$exe" ] && command -v node.exe >/dev/null 2>&1; then',
+    `  exec node.exe "$basedir_win/${relativeTarget}" "$@"`,
+    "else",
+    `  exec node "$basedir/${relativeTarget}" "$@"`,
+    "fi",
+    `# cmd-shim-target=${marker}`,
+    "",
+  ].join("\n");
+}
+
+async function makeVerifiedShimStage(root: string) {
+  const owner = join(root, "owner");
+  const stage = join(owner, "runtime");
+  const installRoot = join(owner, "install");
+  const outside = join(root, "untouched");
+  await mkdir(installRoot, { recursive: true });
+  const marker = (target: string) => slash(join(installRoot, target));
+  const shimText = (path: string, target: string) =>
+    fixtureNodeShim(
+      slash(relative(dirname(join(stage, path)), join(stage, target))),
+      marker(target),
+    );
+  await writeFiles(outside, {
+    "outside-sentinel.txt": sentinel,
+    prisma: fixtureNodeShim(
+      "../unused/index.js",
+      marker(testedShims[4].target),
+    ),
+  });
+  await writeFiles(stage, {
+    ...runtimeFiles,
+    ...shimTestSentinels,
+    [`${playwrightProvider}/package.json`]:
+      '{"name":"playwright","version":"1.65.0","bin":{"playwright":"cli.js"}}',
+    [`${testProvider}/package.json`]:
+      '{"name":"@playwright/test","version":"1.65.0","bin":{"playwright":"cli.js"},"dependencies":{"playwright":"1.65.0"}}',
+    [`${prismaProvider}/package.json`]:
+      '{"name":"prisma","version":"7.10.1","bin":{"prisma":"build/index.js"}}',
+    [`${nextOwner}/package.json`]:
+      '{"name":"next","version":"16.4.5","peerDependencies":{"@playwright/test":"^1.65.0"}}',
+    [`${clientOwner}/package.json`]:
+      '{"name":"@prisma/client","version":"7.10.1","peerDependencies":{"prisma":"*"}}',
+    ...Object.fromEntries(
+      testedShims.map(({ path, target }) => [path, shimText(path, target)]),
+    ),
+  });
+  for (const path of testedShims.map((entry) => entry.path)) {
+    await chmod(join(stage, path), 0o755);
+  }
+  return {
+    stage,
+    outside,
+    installRoot,
+    marker,
+    shimText,
+    options: {
+      stage,
+      installRoot,
+      ownedRoot: owner,
+      ownedIdentity: await lstat(owner),
+    },
+  };
+}
+
+type ShimFixture = Awaited<ReturnType<typeof makeVerifiedShimStage>>;
+
+async function expectShimStageRejection(fixture: ShimFixture) {
+  const before = await buildInventory(fixture.stage);
+  const outsideBefore = await buildInventory(fixture.outside);
+  await expect(omitVerifiedRuntimeShims(fixture.options)).rejects.toThrow(
+    /^Runtime shim staging verification failed\.$/,
+  );
+  expect(await buildInventory(fixture.stage)).toEqual(before);
+  expect(await buildInventory(fixture.outside)).toEqual(outsideBefore);
+}
+
+describe("verified fixture-only CLI shim staging", () => {
+  it("omits exactly the five witnessed wrappers, preserving providers, generated artifacts, and unrelated bins", async () => {
+    await withOwnedRoot(async (root) => {
+      const fixture = await makeVerifiedShimStage(root);
+      const before = await buildInventory(fixture.stage);
+      const outsideBefore = await buildInventory(fixture.outside);
+      await expect(verifyRuntimeTree(fixture.stage)).rejects.toThrow(
+        "Development tooling present",
+      );
+      expect(await omitVerifiedRuntimeShims(fixture.options)).toMatchObject({
+        schemaVersion: 1,
+        count: 5,
+        entries: expect.arrayContaining([
+          {
+            scope: "shared-virtual-store",
+            tool: "playwright",
+            owner: null,
+            provider: { name: "playwright", version: "1.65.0" },
+            bin: "playwright-cli",
+          },
+          {
+            scope: "shared-virtual-store",
+            tool: "prisma",
+            owner: null,
+            provider: { name: "prisma", version: "7.10.1" },
+            bin: "prisma-cli",
+          },
+        ]),
+      });
+      const omitted = new Set<string>(testedShims.map(({ path }) => path));
+      const after = await buildInventory(fixture.stage);
+      expect(after).toEqual(before.filter(({ path }) => !omitted.has(path)));
+      expect((await verifyRuntimeTree(fixture.stage)).entries).toEqual(after);
+      expect(await buildInventory(fixture.outside)).toEqual(outsideBefore);
+      for (const { path } of testedShims) {
+        await expectMissing(join(fixture.stage, path));
+      }
+      await expectShimStageRejection(fixture);
+    });
+  });
+
+  it.each(testedShims)(
+    "still rejects the witnessed wrapper at $path in the unchanged verifier",
+    async ({ path, target }) => {
+      await withOwnedRoot(async (root) => {
+        await writeFiles(root, {
+          ...runtimeFiles,
+          [path]: fixtureNodeShim("../inert.js", slash(join(root, target))),
+        });
+        await expect(verifyRuntimeTree(root)).rejects.toThrow(
+          "Development tooling present",
+        );
+      });
+    },
+  );
+
+  it.each([
+    {
+      name: "an unexpected sixth shim",
+      mutate: async ({ stage }: ShimFixture) =>
+        writeFiles(stage, {
+          [`${virtualStore}/node_modules/.bin/TSX.cmd`]: sentinel,
+        }),
+    },
+    {
+      name: "a prohibited dependency-root package",
+      mutate: async ({ stage }: ShimFixture) =>
+        writeFiles(stage, {
+          "node_modules/prisma/package.json":
+            '{"name":"prisma","version":"7.10.1"}',
+        }),
+    },
+    {
+      name: "a missing witnessed wrapper",
+      mutate: async ({ stage }: ShimFixture) =>
+        rm(join(stage, testedShims[4].path)),
+    },
+    {
+      name: "a changed package-local owner",
+      mutate: async ({ stage }: ShimFixture) =>
+        writeFiles(stage, {
+          [`${clientOwner}/package.json`]:
+            '{"name":"@prisma/client","version":"7.10.2"}',
+        }),
+    },
+    {
+      name: "an ambiguous package-local owner",
+      mutate: async ({ stage }: ShimFixture) =>
+        writeFiles(stage, {
+          [`${virtualStore}/next@16.4.5/node_modules/other/package.json`]:
+            '{"name":"other","version":"1.0.0"}',
+        }),
+    },
+    {
+      name: "an internally resolving but different executable provider",
+      mutate: async ({ stage, shimText }: ShimFixture) =>
+        writeFile(
+          join(stage, testedShims[3].path),
+          shimText(testedShims[3].path, testedShims[1].target),
+        ),
+    },
+    {
+      name: "a changed executable provider version",
+      mutate: async ({ stage }: ShimFixture) =>
+        writeFiles(stage, {
+          [`${prismaProvider}/package.json`]:
+            '{"name":"prisma","version":"7.10.2","bin":{"prisma":"build/index.js"}}',
+        }),
+    },
+    {
+      name: "a directory in place of a witnessed regular wrapper",
+      mutate: async ({ stage }: ShimFixture) => {
+        const shim = join(stage, testedShims[4].path);
+        await rm(shim);
+        await writeFiles(shim, { "untouched.txt": sentinel });
+      },
+    },
+    {
+      name: "a changed declared bin",
+      mutate: async ({ stage }: ShimFixture) =>
+        writeFiles(stage, {
+          [`${prismaProvider}/package.json`]:
+            '{"name":"prisma","version":"7.10.1","bin":{"prisma":"other.js"}}',
+          [`${prismaProvider}/other.js`]: sentinel,
+        }),
+    },
+    {
+      name: "a divergent Windows-compatibility branch",
+      mutate: async ({ stage, shimText }: ShimFixture) =>
+        writeFile(
+          join(stage, testedShims[4].path),
+          shimText(testedShims[4].path, testedShims[4].target).replace(
+            /(\$basedir_win\/[^\n]+?)index\.js/,
+            `$1${sentinel}.js`,
+          ),
+        ),
+    },
+    {
+      name: "unevidenced Node arguments in every wrapper branch",
+      mutate: async ({ stage, shimText }: ShimFixture) =>
+        writeFile(
+          join(stage, testedShims[4].path),
+          shimText(testedShims[4].path, testedShims[4].target).replace(
+            /(^  exec (?:"\$basedir\/node(?:\.exe)?"|node(?:\.exe)?)) /gm,
+            `$1 --require=${sentinel} `,
+          ),
+        ),
+    },
+    {
+      name: "a forged install marker",
+      mutate: async ({ stage, marker, shimText }: ShimFixture) =>
+        writeFile(
+          join(stage, testedShims[4].path),
+          shimText(testedShims[4].path, testedShims[4].target).replace(
+            marker(testedShims[4].target),
+            `${marker(testedShims[4].target)}-${sentinel}`,
+          ),
+        ),
+    },
+    {
+      name: "an executable target escaping the owned tree",
+      mutate: async ({ stage, outside, shimText }: ShimFixture) =>
+        writeFile(
+          join(stage, testedShims[4].path),
+          shimText(
+            testedShims[4].path,
+            relative(stage, join(outside, "prisma")),
+          ),
+        ),
+    },
+  ])(
+    "rejects $name during complete preflight without removing any wrapper",
+    async ({ mutate }) => {
+      await withOwnedRoot(async (root) => {
+        const fixture = await makeVerifiedShimStage(root);
+        await mutate(fixture);
+        await expectShimStageRejection(fixture);
+      });
+    },
+  );
+
+  it("rejects changed ownership and never mutates an unrelated directory", async () => {
+    await withOwnedRoot(async (root) => {
+      const fixture = await makeVerifiedShimStage(root);
+      fixture.options.ownedIdentity = await lstat(fixture.outside);
+      await expectShimStageRejection(fixture);
+    });
+  });
+
+  it.each(["external", "broken"])(
+    "rejects a %s dependency link without mutating staged or outside files",
+    async (kind) => {
+      await withOwnedRoot(async (root) => {
+        const fixture = await makeVerifiedShimStage(root);
+        const wrapperBytes = await Promise.all(
+          testedShims.map(({ path }) => readFile(join(fixture.stage, path))),
+        );
+        const outsideBefore = await buildInventory(fixture.outside);
+        const link = join(fixture.stage, "node_modules", "other");
+        await linkedDirectory(
+          kind === "external" ? fixture.outside : join(root, "missing"),
+          link,
+        );
+        await expect(
+          omitVerifiedRuntimeShims(fixture.options),
+        ).rejects.toThrow();
+        await expect(verifyRuntimeTree(fixture.stage)).rejects.toThrow();
+        expect(
+          await Promise.all(
+            testedShims.map(({ path }) => readFile(join(fixture.stage, path))),
+          ),
+        ).toEqual(wrapperBytes);
+        expect(await buildInventory(fixture.outside)).toEqual(outsideBefore);
+        expect((await lstat(link)).isSymbolicLink()).toBe(true);
+      });
+    },
+  );
 });

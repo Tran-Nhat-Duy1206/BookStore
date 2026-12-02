@@ -208,6 +208,434 @@ export async function buildInventory(root) {
   return result;
 }
 
+// pnpm 11.7.0 bundles @zkochan/cmd-shim 9.0.6 (generateShShim).
+// Its output includes Windows compatibility branches even on Ubuntu. Treat
+// every byte as data, validating both basedir variants and all exec branches.
+const nodeShimHeader =
+  '#!/bin/sh\nbasedir=$(dirname "$(echo "$0" | sed -e \'s,\\\\,/,g\')")\nbasedir_win="$basedir"\nexe=""\nmsys=""\n\ncase `uname -a` in\n  *CYGWIN*|*MINGW*|*MSYS*)\n    if command -v cygpath > /dev/null 2>&1; then\n      basedir_win=`cygpath -w "$basedir"`\n    fi\n    exe=".exe"\n    msys="true"\n  ;;\n  *WSL2*)\n    if command -v wslpath > /dev/null 2>&1; then\n      basedir_win="$(wslpath -w "$basedir" 2> /dev/null)"\n      if [ $? -ne 0 ] || [ -z "$basedir_win" ]; then\n        basedir_win="$basedir"\n      else\n        exe=".exe"\n      fi\n    fi\n  ;;\nesac\n\n';
+const safeRelative =
+  /^(?:\.\.\/)+(?:[A-Za-z0-9@+._ ()-]+\/)*[A-Za-z0-9@+._ ()-]+$/;
+const safeAbsolute = /^(?:[A-Za-z]:)?\/[A-Za-z0-9@+._ ()/-]+$/;
+const safeFlag = /^--?[A-Za-z0-9][A-Za-z0-9._-]*(?:=[A-Za-z0-9@+._:/()-]+)?$/;
+const invocation = [
+  [
+    'if [ -n "$exe" ] && [ -x "$basedir/node.exe" ]; then',
+    '"$basedir/node.exe"',
+    "$basedir_win",
+  ],
+  ['elif [ -x "$basedir/node" ]; then', '"$basedir/node"', "$basedir"],
+  ["elif command -v node >/dev/null 2>&1; then", "node", "$basedir"],
+  [
+    'elif [ -n "$exe" ] && command -v node.exe >/dev/null 2>&1; then',
+    "node.exe",
+    "$basedir_win",
+  ],
+  ["else", "node", "$basedir"],
+];
+function execParts(line, runner, base) {
+  if (!line?.endsWith(' "$@"') || !line.startsWith(runner + " ")) return null;
+  const args = line.slice(runner.length + 1, -5).trim();
+  const prefix = `"${base}/`;
+  const at = args.indexOf(prefix);
+  if (at < 0 || (at > 0 && args[at - 1] !== " ")) return null;
+  const close = args.indexOf('"', at + prefix.length);
+  if (close < 0) return null;
+  const relativeTarget = args.slice(at + prefix.length, close);
+  if (!safeRelative.test(relativeTarget)) return null;
+  const flagParts = (value) => {
+    const trimmed = value.trim();
+    if (!trimmed) return [];
+    const flags = trimmed
+      .split(/ +/u)
+      .map(
+        (flag) =>
+          /^(?:"([^"']+)"|'([^"']+)')$/.exec(flag)?.slice(1).find(Boolean) ??
+          flag,
+      );
+    return flags.every((flag) => safeFlag.test(flag)) ? flags : null;
+  };
+  const before = flagParts(args.slice(0, at));
+  const afterText = args.slice(close + 1);
+  if (afterText && !afterText.startsWith(" ")) return null;
+  const after = flagParts(afterText);
+  return before && after ? { relativeTarget, before, after } : null;
+}
+export function parseNodeShim(bytes) {
+  if (!Buffer.isBuffer(bytes) || bytes.length > 16384) return null;
+  const text = bytes.toString("utf8").replace(/\r\n/g, "\n");
+  if (!text.startsWith(nodeShimHeader) || /[^\x20-\x7e\n]/.test(text))
+    return null;
+  const lines = text.slice(nodeShimHeader.length).split("\n");
+  if (lines[0]?.startsWith("export PATH=")) {
+    if (!/^export PATH="[A-Za-z0-9@+._ :/()-]+:\$PATH"$/.test(lines.shift()))
+      return null;
+  }
+  if (lines[0] === 'if [ -z "$NODE_PATH" ]; then') {
+    const paths = /^  export NODE_PATH="([A-Za-z0-9@+._ :/()-]+)"$/.exec(
+      lines[1],
+    )?.[1];
+    if (
+      !paths ||
+      lines[2] !== "else" ||
+      lines[3] !== `  export NODE_PATH="${paths}:$NODE_PATH"` ||
+      lines[4] !== "fi"
+    )
+      return null;
+    lines.splice(0, 5);
+  }
+  const branches = [];
+  if (lines[0] === invocation[0][0]) {
+    for (const [guard, runner, base] of invocation) {
+      if (lines.shift() !== guard) return null;
+      const line = lines.shift();
+      if (!line?.startsWith("  exec ")) return null;
+      branches.push(execParts(line.slice(7), runner, base));
+    }
+    if (lines.shift() !== "fi") return null;
+  } else {
+    // Pinned generator may use an explicit Node executable instead of a
+    // branch chain. Accept only a quoted, absolute Node interpreter.
+    const direct =
+      /^exec ("(?:[A-Za-z]:)?\/[A-Za-z0-9@+._ ()/-]+\/node(?:\.exe)?") /.exec(
+        lines[0] ?? "",
+      );
+    if (!direct) return null;
+    branches.push(
+      execParts(
+        lines.shift().slice(5),
+        direct[1],
+        direct[1].endsWith('.exe"') ? "$basedir_win" : "$basedir",
+      ),
+    );
+    if (lines.shift() !== "exit $?") return null;
+  }
+  const marker = /^# cmd-shim-target=(.+)$/.exec(lines.shift() ?? "")?.[1];
+  if (
+    !marker ||
+    !safeAbsolute.test(marker) ||
+    lines.length !== 1 ||
+    lines[0] !== ""
+  )
+    return null;
+  if (
+    branches.some((branch) => !branch) ||
+    new Set(branches.map((branch) => JSON.stringify(branch))).size !== 1
+  )
+    return null;
+  const { relativeTarget, before, after } = branches[0];
+  return {
+    relativeTarget,
+    hasArguments: before.length !== 0 || after.length !== 0,
+    marker,
+    template:
+      branches.length === 5 ? "pnpm-node-five-branch" : "pnpm-node-explicit",
+  };
+}
+
+const shimStagingError = "Runtime shim staging verification failed.";
+const shimRules = [
+  {
+    tool: "playwright",
+    owner: { name: "@playwright/test", version: "1.65.0" },
+    provider: { name: "playwright", version: "1.65.0" },
+    bin: "playwright-cli",
+    executable: "cli.js",
+  },
+  {
+    tool: "playwright",
+    owner: { name: "next", version: "16.4.5" },
+    provider: { name: "@playwright/test", version: "1.65.0" },
+    bin: "playwright-test-cli",
+    executable: "cli.js",
+  },
+  {
+    tool: "prisma",
+    owner: { name: "@prisma/client", version: "7.10.1" },
+    provider: { name: "prisma", version: "7.10.1" },
+    bin: "prisma-cli",
+    executable: "build/index.js",
+  },
+  {
+    tool: "playwright",
+    owner: null,
+    provider: { name: "playwright", version: "1.65.0" },
+    bin: "playwright-cli",
+    executable: "cli.js",
+  },
+  {
+    tool: "prisma",
+    owner: null,
+    provider: { name: "prisma", version: "7.10.1" },
+    bin: "prisma-cli",
+    executable: "build/index.js",
+  },
+];
+const prohibitedRootTools = [
+  "tsx",
+  "typescript",
+  "vitest",
+  "playwright",
+  "prisma",
+  "better-auth",
+];
+const prohibitedShim =
+  /(?:^|\/)\.bin\/(?:tsx|typescript|vitest|playwright|prisma|better-auth)(?:\.(?:cmd|ps1))?$/i;
+
+function matchesSnapshot(snapshot, pkg) {
+  const key = `${pkg.name.replace("/", "+")}@${pkg.version}`;
+  return (
+    snapshot === key ||
+    (snapshot.startsWith(key) &&
+      /^[_(][A-Za-z0-9@+._()-]+$/.test(snapshot.slice(key.length)))
+  );
+}
+
+async function exactPackage(dir, identity) {
+  check(
+    (await lstat(dir)).isDirectory() && (await realpath(dir)) === dir,
+    shimStagingError,
+  );
+  const meta = await objectJson(join(dir, "package.json"));
+  check(
+    meta.name === identity.name && meta.version === identity.version,
+    shimStagingError,
+  );
+  return meta;
+}
+
+async function exactShimOwner(stage, parts, owner) {
+  const store = ["node_modules", ".pnpm"];
+  const shared = [...store, "node_modules", ".bin"];
+  if (!owner) return parts.join("/") === shared.join("/");
+  if (
+    parts[0] !== store[0] ||
+    parts[1] !== store[1] ||
+    !parts[2] ||
+    !matchesSnapshot(parts[2], owner) ||
+    parts[3] !== "node_modules"
+  )
+    return false;
+  const snapshotModules = join(stage, ...parts.slice(0, 4));
+  const ownerParts = owner.name.split("/");
+  const local = parts.slice(4).join("/");
+  if (local === ".bin") {
+    // A snapshot bin has a package-local owner only when the snapshot
+    // physically contains exactly one package, not merely a peer link.
+    const physical = [];
+    for (const dir of await readdir(snapshotModules, { withFileTypes: true })) {
+      if (!dir.isDirectory() || dir.name.startsWith(".")) continue;
+      if (dir.name.startsWith("@")) {
+        for (const scoped of await readdir(join(snapshotModules, dir.name), {
+          withFileTypes: true,
+        }))
+          if (scoped.isDirectory()) physical.push(`${dir.name}/${scoped.name}`);
+      } else physical.push(dir.name);
+    }
+    if (physical.length !== 1 || physical[0] !== owner.name) return false;
+  } else if (local !== [...ownerParts, "node_modules", ".bin"].join("/")) {
+    return false;
+  }
+  await exactPackage(join(snapshotModules, ...ownerParts), owner);
+  return true;
+}
+
+function sameFile(a, b) {
+  return (
+    a.isFile() &&
+    b.isFile() &&
+    a.nlink === 1 &&
+    b.nlink === 1 &&
+    a.dev === b.dev &&
+    a.ino === b.ino &&
+    a.size === b.size &&
+    a.mode === b.mode &&
+    a.mtimeMs === b.mtimeMs &&
+    a.ctimeMs === b.ctimeMs
+  );
+}
+
+async function verifyShimPlanItem(stage, installRoot, entry, rule) {
+  const path = join(stage, entry.path);
+  const info = await lstat(path);
+  check(
+    entry.type === "file" &&
+      info.isFile() &&
+      info.nlink === 1 &&
+      info.size > 0 &&
+      info.size <= 16384 &&
+      (process.platform === "win32" || (info.mode & 0o111) !== 0) &&
+      (await realpath(path)) === path,
+    shimStagingError,
+  );
+  const bytes = await readFile(path);
+  check(
+    createHash("sha256").update(bytes).digest("hex") === entry.sha256 &&
+      sameFile(info, await lstat(path)),
+    shimStagingError,
+  );
+  const parsed = parseNodeShim(bytes);
+  check(
+    parsed?.template === "pnpm-node-five-branch" && !parsed.hasArguments,
+    shimStagingError,
+  );
+  const lexical = resolve(dirname(path), parsed.relativeTarget);
+  check(
+    inside(join(stage, "node_modules"), lexical) &&
+      resolve(parsed.marker) === join(installRoot, relative(stage, lexical)),
+    shimStagingError,
+  );
+  const canonical = await realpath(lexical);
+  const parts = toPosix(relative(stage, canonical)).split("/");
+  const expected = [
+    "node_modules",
+    ".pnpm",
+    parts[2],
+    "node_modules",
+    ...rule.provider.name.split("/"),
+    ...rule.executable.split("/"),
+  ];
+  check(
+    inside(stage, canonical) &&
+      parts[2] &&
+      matchesSnapshot(parts[2], rule.provider) &&
+      parts.join("/") === expected.join("/") &&
+      (await lstat(canonical)).isFile(),
+    shimStagingError,
+  );
+  const dir = join(
+    stage,
+    ...expected.slice(0, 4),
+    ...rule.provider.name.split("/"),
+  );
+  const meta = await exactPackage(dir, rule.provider);
+  const bin =
+    typeof meta.bin === "string" && basename(meta.name) === rule.tool
+      ? meta.bin
+      : meta.bin?.[rule.tool];
+  check(
+    typeof bin === "string" && resolve(dir, bin) === canonical,
+    shimStagingError,
+  );
+  return { path, info, entry };
+}
+
+// The install output was renamed into the builder's private owned directory;
+// the fixed marker still describes the lexical target at its pre-rename path.
+// Validate the entire batch before touching any wrapper and compare the full
+// inventory afterward, including provider payloads and unrelated executables.
+export async function omitVerifiedRuntimeShims({
+  stage,
+  installRoot,
+  ownedRoot,
+  ownedIdentity,
+}) {
+  try {
+    const root = await lstat(ownedRoot);
+    const stageIdentity = await lstat(stage);
+    check(
+      root.isDirectory() &&
+        root.dev === ownedIdentity.dev &&
+        root.ino === ownedIdentity.ino &&
+        (await realpath(ownedRoot)) === ownedRoot &&
+        stage === join(ownedRoot, "runtime") &&
+        installRoot === join(ownedRoot, "install") &&
+        stageIdentity.isDirectory() &&
+        (await realpath(stage)) === stage &&
+        (await lstat(installRoot)).isDirectory() &&
+        (await realpath(installRoot)) === installRoot &&
+        !(await exists(join(installRoot, "node_modules"))),
+      shimStagingError,
+    );
+    const before = await buildInventory(stage);
+    check(
+      !before.some(({ path }) =>
+        prohibitedRootTools.some((tool) => path === `node_modules/${tool}`),
+      ),
+      shimStagingError,
+    );
+    const matches = before.filter(({ path }) => prohibitedShim.test(path));
+    check(matches.length === shimRules.length, shimStagingError);
+    const plan = [];
+    const used = new Set();
+    for (const rule of shimRules) {
+      const candidates = [];
+      for (const entry of matches) {
+        const parts = entry.path.split("/");
+        if (
+          parts.pop() === rule.tool &&
+          (await exactShimOwner(stage, parts, rule.owner))
+        )
+          candidates.push(entry);
+      }
+      check(
+        candidates.length === 1 && !used.has(candidates[0].path),
+        shimStagingError,
+      );
+      const item = await verifyShimPlanItem(
+        stage,
+        installRoot,
+        candidates[0],
+        rule,
+      );
+      used.add(item.entry.path);
+      plan.push(item);
+    }
+    const checkOwnership = async () => {
+      const current = await lstat(ownedRoot);
+      const runtime = await lstat(stage);
+      check(
+        current.isDirectory() &&
+          current.dev === root.dev &&
+          current.ino === root.ino &&
+          runtime.isDirectory() &&
+          runtime.dev === stageIdentity.dev &&
+          runtime.ino === stageIdentity.ino &&
+          (await realpath(stage)) === stage,
+        shimStagingError,
+      );
+    };
+    // Revalidate all planned regular files before the first mutation. Check
+    // directory containment and inode again immediately before each unlink.
+    await checkOwnership();
+    for (const item of plan)
+      check(
+        (await realpath(item.path)) === item.path &&
+          sameFile(item.info, await lstat(item.path)),
+        shimStagingError,
+      );
+    for (const item of plan) {
+      await checkOwnership();
+      check(
+        (await realpath(item.path)) === item.path &&
+          sameFile(item.info, await lstat(item.path)),
+        shimStagingError,
+      );
+      await unlink(item.path);
+    }
+    const after = await buildInventory(stage);
+    check(
+      JSON.stringify(after) ===
+        JSON.stringify(before.filter(({ path }) => !used.has(path))),
+      shimStagingError,
+    );
+    return {
+      schemaVersion: 1,
+      count: shimRules.length,
+      entries: shimRules.map(({ owner, provider, tool, bin }) => ({
+        scope: owner ? "package-local" : "shared-virtual-store",
+        tool,
+        owner: owner && { ...owner },
+        provider: { ...provider },
+        bin,
+      })),
+    };
+  } catch {
+    // The wrapper and dependency tree may contain source paths or untrusted
+    // metadata. No raw parsing, filesystem or dependency error is emitted.
+    throw new PackageError(shimStagingError);
+  }
+}
+
 async function buildInfo(root) {
   const dir = join(root, ".next");
   check(
@@ -663,6 +1091,12 @@ export async function buildPackage({
       );
     }
     await stageAliases(source, stage, manifest);
+    const shimOmission = await omitVerifiedRuntimeShims({
+      stage,
+      installRoot: install,
+      ownedRoot: temp,
+      ownedIdentity: tempIdentity,
+    });
     const inventory = await verifyRuntimeTree(stage);
     const archive = join(temp, artifact);
     // Only extract an archive we produced in this private workspace from our
@@ -750,6 +1184,7 @@ export async function buildPackage({
           "Existing fixture build from this isolated checkout; build ID does not independently attest provenance.",
       },
       inventory,
+      shimOmission,
     };
     const receipt = join(temp, receiptName);
     await writeFile(receipt, `${JSON.stringify(result, null, 2)}\n`, {
