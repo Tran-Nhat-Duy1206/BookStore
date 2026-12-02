@@ -35,6 +35,10 @@ if ($LASTEXITCODE -ne 0) { throw 'Build failed; demo not started.' }
 pnpm exec tsx scripts/start-release.ts staging-demo --port=3002
 ```
 
+## Chạy từ gói Linux
+
+Trong [gói runtime demo đã xác minh](./operational-packaging.md), dùng `DATA_SOURCE=fixture node scripts/start-release.js staging-demo` từ thư mục giải nén với môi trường tiến trình cha được kiểm soát. Không dùng `pnpm start` làm điểm vào cho gói. Lệnh `pnpm exec tsx` ở trên vẫn dành cho checkout; gói không cần pnpm hay tsx lúc chạy.
+
 ## Kiểm tra và dừng
 
 1. Giữ launcher ở phiên terminal chạy foreground. Kiểm tra nó không báo lỗi hoặc thoát và dùng đúng địa chỉ/cổng của lần chạy. Kiểm tra cổng trước khi khởi động không giữ chỗ: socket kiểm tra đã đóng trước khi Next.js bind, nên tiến trình khác có thể lấy cổng trước. Nếu cổng bận hoặc lần chạy thoát, không xem trang đang trả lời trên cổng đó là demo của mình. Không dừng tiến trình khác; sửa cấu hình hoặc chọn một cổng hợp lệ còn trống rồi chạy lại.
