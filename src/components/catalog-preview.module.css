@@ -1,0 +1,219 @@
+.page {
+  width: min(100% - 2rem, 70rem);
+  margin-inline: auto;
+  padding-block: clamp(1.5rem, 4vw, 3.5rem);
+  overflow-wrap: anywhere;
+}
+
+.notice {
+  margin-block-end: 1.5rem;
+  padding: 0.75rem 1rem;
+  border: 1px solid var(--border);
+  border-inline-start: 0.25rem solid var(--primary);
+  background: var(--surface-muted);
+}
+
+.heading {
+  margin-block: 0 0.5rem;
+  font-size: clamp(1.85rem, 5vw, 3rem);
+  letter-spacing: -0.02em;
+}
+
+.lede,
+.muted {
+  color: var(--muted);
+}
+
+.filters {
+  display: grid;
+  gap: 1rem;
+  align-items: end;
+  margin-block: 1.5rem;
+  padding: 1rem;
+  border: 1px solid var(--border);
+  border-radius: 0.75rem;
+  background: var(--surface);
+}
+
+.field {
+  display: grid;
+  min-width: 0;
+  gap: 0.25rem;
+  font-weight: 500;
+}
+
+.field input,
+.field select {
+  width: 100%;
+  min-width: 0;
+  min-height: 2.75rem;
+  padding: 0.45rem 0.65rem;
+  border: 1px solid var(--brown-600);
+  border-radius: 0.4rem;
+  color: var(--foreground);
+  background: var(--surface);
+}
+
+.button {
+  justify-self: start;
+  min-height: 2.75rem;
+  padding: 0.5rem 1rem;
+  border: 1px solid var(--primary);
+  border-radius: 0.4rem;
+  color: var(--button-fg);
+  background: var(--button-bg);
+  font-weight: 500;
+}
+
+.button:hover {
+  background: var(--primary-hover);
+}
+
+.navLink,
+.cardLink {
+  display: inline-flex;
+  align-items: center;
+  min-height: 2.75rem;
+  color: var(--primary);
+  text-decoration: underline;
+  text-underline-offset: 0.2em;
+}
+
+.page :is(a, button, input, select):focus-visible {
+  outline: 3px solid var(--focus);
+  outline-offset: 4px;
+  scroll-margin-block: 1rem;
+}
+
+.cards,
+.offers {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr));
+  gap: 1rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.card,
+.offer {
+  min-width: 0;
+  padding: 1rem;
+  border: 1px solid var(--border);
+  border-radius: 0.75rem;
+  background: var(--surface);
+}
+
+.card article {
+  display: grid;
+  gap: 0.65rem;
+}
+
+.card h2,
+.offer h3 {
+  font-size: 1.2rem;
+  letter-spacing: normal;
+}
+
+.card p,
+.offer p {
+  margin: 0;
+}
+
+.cover {
+  display: grid;
+  place-content: center;
+  justify-items: center;
+  gap: 0.65rem;
+  width: min(100%, 8.75rem);
+  aspect-ratio: 3 / 4;
+  margin: 0;
+  padding: 0.65rem;
+  border: 1px solid var(--border);
+  border-radius: 0.4rem;
+  color: var(--foreground);
+  background: var(--surface-muted);
+  text-align: center;
+}
+
+.coverArt {
+  display: block;
+  width: min(100%, 8.75rem);
+  height: auto;
+  border: 1px solid var(--border);
+  border-radius: 0.4rem;
+}
+
+.coverIcon {
+  width: 2rem;
+  height: 2rem;
+  color: var(--primary);
+}
+
+.detail {
+  display: grid;
+  gap: 1rem;
+  margin-block: 1rem 2rem;
+}
+
+.facts {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 11rem), 1fr));
+  gap: 0.65rem 1rem;
+  margin: 1rem 0;
+}
+
+.facts div {
+  min-width: 0;
+}
+
+.facts dt {
+  font-weight: 500;
+}
+
+.facts dd {
+  margin-inline-start: 0;
+  color: var(--muted);
+}
+
+.status {
+  font-weight: 500;
+}
+
+.price {
+  font-size: 1.1rem;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+
+.offerHeading {
+  margin-block-end: 0.75rem;
+}
+
+.offer {
+  display: grid;
+  align-content: start;
+  gap: 0.5rem;
+}
+
+@media (min-width: 53rem) {
+  .filters {
+    grid-template-columns: minmax(0, 2fr) repeat(2, minmax(0, 1fr)) auto;
+  }
+}
+
+@media (min-width: 38rem) {
+  .detail {
+    grid-template-columns: minmax(8rem, 11rem) minmax(0, 1fr);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .page :is(a, button) {
+    transition: none;
+  }
+
+  .page button:active {
+    transform: none;
+  }
+}
