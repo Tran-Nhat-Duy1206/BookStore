@@ -1,0 +1,662 @@
+name: Fixture systemd recovery follow-up evidence
+
+on:
+  push:
+    branches: [experiment/fixture-systemd-recovery-followup]
+
+permissions:
+  contents: read
+
+jobs:
+  isolated-package:
+    if: >-
+      ${{ github.repository == 'Tran-Nhat-Duy1206/BookStore' &&
+          github.ref == 'refs/heads/experiment/fixture-systemd-recovery-followup' &&
+          github.event.created == true && github.event.deleted == false &&
+          github.event.forced == false && github.run_attempt == '1' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CI: "true"
+      DATA_SOURCE: fixture
+      NEXT_TELEMETRY_DISABLED: "1"
+      DATABASE_URL: ""
+      TEST_DATABASE_URL: ""
+      BOOKSTORE_LOCAL_DB_READS: ""
+      APP_SHA: cf4effd47a50c94b7c03845ce3765eee8ce1fddf
+      OPS_SHA: 30981079d16dd1c40f4e232277f73e6dd223fdfa
+      EXPERIMENT_SHA: ${{ github.sha }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Verify GitHub-hosted Linux and start the time budget
+        id: hosted
+        timeout-minutes: 1
+        run: |
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$RUNNER_OS" = Linux
+          printf 'started=%s\n' "$(date +%s)" >> "$GITHUB_OUTPUT"
+      - name: Check out the experiment push
+        id: experiment
+        timeout-minutes: 1
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          path: experiment
+          persist-credentials: false
+      - name: Check out the pinned application separately
+        id: application
+        timeout-minutes: 1
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ env.APP_SHA }}
+          path: app
+          persist-credentials: false
+      - name: Check out pinned operations candidate separately
+        id: operations
+        timeout-minutes: 1
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ env.OPS_SHA }}
+          path: ops-candidate
+          persist-credentials: false
+      - name: Verify revisions and stage only the external harness
+        id: prepare
+        timeout-minutes: 1
+        run: |
+          test "$(git -C experiment rev-parse --verify HEAD)" = "$EXPERIMENT_SHA"
+          test "$(git -C app rev-parse --verify HEAD)" = "$APP_SHA"
+          test -z "$(git -C app status --porcelain)"
+          test "$(git -C ops-candidate rev-parse HEAD)" = "$OPS_SHA"
+          test -z "$(git -C ops-candidate status --porcelain)"
+          umask 077
+          destination="$RUNNER_TEMP/fixture-systemd-recovery"
+          mkdir "$destination"
+          printf 'owned_identity=%s\n' "$(stat -c '%d:%i:%u' -- "$destination")" >> "$GITHUB_OUTPUT"
+          source=experiment/experiments/fixture-systemd-recovery-followup/fixture-systemd-recovery.mjs
+          test -f "$source" && test ! -L "$source"
+          install -m 0600 -- "$source" "$destination/fixture-systemd-recovery.mjs"
+      - name: Set up pinned pnpm
+        id: pnpm
+        timeout-minutes: 1
+        uses: pnpm/action-setup@9bbca1e9dc2902adb87e8780fe5c98796985a62d # v6.1.1
+        with:
+          version: 11.7.0
+          run_install: false
+          package_json_file: app/package.json
+      - name: Set up pinned Node.js
+        id: node
+        timeout-minutes: 1
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 24.19.0
+          package-manager-cache: false
+      - name: Check disposable host readiness and free space before building
+        id: prerequisites
+        timeout-minutes: 1
+        run: |
+          set -euo pipefail
+          base="$RUNNER_TEMP/fixture-systemd-recovery"
+          umask 077
+          free=$(df -B1 --output=avail "$RUNNER_TEMP" | awk 'NR==2 {print $1}')
+          target_free=$(df -B1 --output=avail /var/lib | awk 'NR==2 {print $1}')
+          opt_free=$(df -B1 --output=avail /opt | awk 'NR==2 {print $1}')
+          [[ "$free" =~ ^[0-9]+$ && "$target_free" =~ ^[0-9]+$ && "$opt_free" =~ ^[0-9]+$ ]]
+          status=blocked
+          if [[ "$(uname -m)" = x86_64 ]] && [[ "$(cat /proc/1/comm)" = systemd ]] &&
+             [[ "$(systemctl --version | sed -n '1s/^systemd \([0-9]*\) .*/\1/p')" = 255 ]] &&
+             [[ -f /sys/fs/cgroup/cgroup.controllers ]] &&
+             [[ "$(systemctl show -p LoadState --value bookstore-fixture.service)" = not-found ]] &&
+             [[ ! -e /var/lib/bookstore-fixture && ! -L /var/lib/bookstore-fixture && ! -e /opt/bookstore-fixture && ! -L /opt/bookstore-fixture ]] &&
+             [[ ! -e /etc/systemd/system/bookstore-fixture.service && ! -L /etc/systemd/system/bookstore-fixture.service ]] &&
+             [[ -z "$(/usr/bin/ss -Hltn 'sport = :3001')" ]] &&
+             ! getent passwd bookstore-fixture >/dev/null && ! getent group bookstore-fixture >/dev/null &&
+             sudo -n /usr/bin/true &&
+             ((free >= 10*1024*1024*1024 && target_free >= 4*1024*1024*1024 && opt_free >= 2*1024*1024*1024)); then
+            status=ready
+          fi
+          printf '{"status":"%s","buildFreeBytes":%s,"runtimeFreeBytes":%s,"custodyFreeBytes":%s,"classification":"temporary-runner-custody"}\n' "$status" "$free" "$target_free" "$opt_free" > "$base/preflight.json"
+          test "$status" = ready
+      - name: Diagnose the exact owned host layout before audit or build
+        id: preliminary
+        timeout-minutes: 2
+        run: |
+          umask 077
+          base="$RUNNER_TEMP/fixture-systemd-recovery"
+          printf 'preflight-only\n' > "$base/probe-placeholder"
+          cat > "$base/owned-service.sh" <<'OWNED_SERVICE'
+          set -euo pipefail
+          umask 077
+          kind=${1-}
+          [[ $# == 1 && ( "$kind" == preliminary || "$kind" == rehearsal ) ]]
+          base="$RUNNER_TEMP/fixture-systemd-recovery"
+          handoff="$base/private-handoff"
+          unit=bookstore-fixture.service
+          fragment="/etc/systemd/system/$unit"
+          root=/var/lib/bookstore-fixture
+          dest=/opt/bookstore-fixture
+          node="$dest/node/bin/node"
+          template="$GITHUB_WORKSPACE/ops-candidate/ops/fixture-staging/$unit"
+          archive="$handoff/staging-demo.tar.gz"
+          manifest="$handoff/staging-demo.receipt.json"
+          prefix=service
+          out="$base/evidence"
+          if [[ "$kind" == preliminary ]]; then prefix=preliminary; out="$base"; fi
+          raw="$base/${prefix}-raw.json"
+          owned_uid= owned_gid= staged_fragment= staged_identity= unit_identity=
+          activation_possible=0
+          phase=host-checks
+          result=fail
+          declare -A ids=() types=() cleanup_results=()
+          declare -a owned=()
+          # Every registered object is beneath a newly created directory; no adoption.
+          identity() { sudo -n /usr/bin/stat -c '%d:%i:%u' -- "$1" 2>/dev/null; }
+          absent() { sudo -n /usr/bin/test ! -e "$1" && sudo -n /usr/bin/test ! -L "$1"; }
+          register_resource() { owned+=("$1"); types[$1]=$2; ids[$1]=; }
+          record_identity() { ids[$1]=$(identity "$1"); [[ "${ids[$1]}" =~ ^[0-9]+:[0-9]+:0$ ]]; }
+          make_dir() { sudo -n /usr/bin/mkdir -m "$2" -- "$1"; register_resource "$1" directory; record_identity "$1"; }
+          install_file() {
+            local target=$2 rc=0
+            absent "$target"
+            register_resource "$target" file
+            sudo -n /usr/bin/install -m "$3" -- "$1" "$target" || rc=$?
+            if ! absent "$target"; then record_identity "$target"; fi
+            return "$rc"
+          }
+          manager_quiet() {
+            local jobs members sockets
+            jobs=$(timeout 4s /usr/bin/systemctl list-jobs --no-legend --no-pager --plain 2>/dev/null) || return 1
+            [[ -z "$(awk -v u="$unit" '$2==u {print $1}' <<< "$jobs")" ]] || return 1
+            if [[ -e /sys/fs/cgroup/system.slice/bookstore-fixture.service/cgroup.procs ]]; then
+              members=$(sudo -n /usr/bin/cat /sys/fs/cgroup/system.slice/bookstore-fixture.service/cgroup.procs 2>/dev/null) || return 1
+              [[ -z "$members" ]] || return 1
+            fi
+            sockets=$(/usr/bin/ss -Hltn 'sport = :3001' 2>/dev/null) || return 1
+            [[ -z "$sockets" ]]
+          }
+          resource_role() {
+            case "$1" in
+              "$root") echo fixture-base;; "$root/releases") echo release-parent;;
+              "$dest") echo install-parent;; "$dest/node") echo node-parent;; "$dest/node/bin") echo node-bin;; "$node") echo node-executable;;
+              "$dest/input") echo input-parent;; "$dest/input/staging-demo.tar.gz") echo archive;;
+              "$dest/input/staging-demo.receipt.json") echo builder-receipt;; "$dest/input/attestation.json") echo attestation;;
+              "$dest/code") echo code-parent;; "$dest/code/scripts") echo scripts-parent;;
+              "$dest/code/scripts/rehearse-fixture-staging.mjs") echo rehearsal-code;;
+              "$dest/code/scripts/package-staging-demo.mjs") echo builder-code;;
+              "$dest/code/ops") echo ops-parent;; "$dest/code/ops/fixture-staging") echo unit-copy-parent;;
+              "$dest/code/ops/fixture-staging/$unit") echo template-copy;; *) return 1;;
+            esac
+          }
+          cleanup() {
+            local rc=$? p parent role index safe=1 release_safe=1 loaded frag dropins main users n current gid
+            trap - EXIT INT TERM
+            set +e
+            for n in manager fragment staged-fragment user group release-selector-or-lock raw-receipt fixture-base release-parent install-parent node-parent node-bin node-executable input-parent archive builder-receipt attestation code-parent scripts-parent rehearsal-code builder-code ops-parent unit-copy-parent template-copy; do cleanup_results[$n]=not-created; done
+            if [[ -n "$unit_identity" ]]; then
+              cleanup_results[fragment]=identity-unproved
+              if [[ "$(identity "$fragment")" == "$unit_identity" ]] && sudo -n /usr/bin/cmp -s -- "$template" "$fragment"; then
+                cleanup_results[manager]=manager-unproved
+                if ! loaded=$(timeout 4s /usr/bin/systemctl show -p LoadState --value "$unit" 2>/dev/null) ||
+                   ! frag=$(timeout 4s /usr/bin/systemctl show -p FragmentPath --value "$unit" 2>/dev/null) ||
+                   ! dropins=$(timeout 4s /usr/bin/systemctl show -p DropInPaths --value "$unit" 2>/dev/null) ||
+                   ! main=$(timeout 4s /usr/bin/systemctl show -p MainPID --value "$unit" 2>/dev/null); then
+                  release_safe=0
+                elif [[ "$loaded" == loaded && "$frag" == "$fragment" && -z "$dropins" ]]; then
+                  if ((activation_possible)); then
+                    timeout 18s sudo -n /usr/bin/systemctl stop "$unit" >/dev/null 2>&1 || release_safe=0
+                    main=$(timeout 4s /usr/bin/systemctl show -p MainPID --value "$unit" 2>/dev/null) || release_safe=0
+                  fi
+                  [[ "$main" == 0 ]] || release_safe=0
+                elif [[ "$loaded" != not-found || -n "$frag" || -n "$dropins" || ( -n "$main" && "$main" != 0 ) || "$activation_possible" != 0 ]]; then
+                  release_safe=0
+                fi
+                manager_quiet || release_safe=0
+                if ((release_safe)); then
+                  cleanup_results[manager]=quiet
+                  if [[ "$(identity "$fragment")" == "$unit_identity" ]] && sudo -n /usr/bin/unlink "$fragment" 2>/dev/null; then
+                    cleanup_results[fragment]=removed
+                    timeout 8s sudo -n /usr/bin/systemctl daemon-reload >/dev/null 2>&1 || cleanup_results[manager]=reload-failed
+                    if ! loaded=$(timeout 4s /usr/bin/systemctl show -p LoadState --value "$unit" 2>/dev/null) || [[ "$loaded" != not-found ]] || ! manager_quiet; then cleanup_results[manager]=manager-unproved; fi
+                  else
+                    cleanup_results[fragment]=removal-failed
+                  fi
+                fi
+              else
+                release_safe=0
+              fi
+              if [[ "${cleanup_results[fragment]}" != removed || "${cleanup_results[manager]}" != quiet ]]; then release_safe=0; fi
+            fi
+            if [[ -n "$staged_fragment" ]]; then
+              cleanup_results[staged-fragment]=identity-unproved
+              if [[ -n "$staged_identity" && "$(identity "$staged_fragment")" == "$staged_identity" ]]; then
+                cleanup_results[staged-fragment]=removal-failed
+                if sudo -n /usr/bin/unlink "$staged_fragment" 2>/dev/null; then cleanup_results[staged-fragment]=removed; fi
+              fi
+            fi
+            if [[ -n "${types[$root]-}" ]]; then
+              cleanup_results[release-selector-or-lock]=not-present
+              for p in "$root/active" "$root/rehearsal.lock"; do if ! absent "$p"; then cleanup_results[release-selector-or-lock]=left-untouched; fi; done
+            fi
+            for ((index=${#owned[@]}-1; index>=0; index--)); do
+              p=${owned[index]}
+              role=$(resource_role "$p") || { safe=0; continue; }
+              cleanup_results[$role]=identity-unproved
+              parent=${p%/*}
+              if [[ -n "${types[$parent]-}" && ( -z "${ids[$parent]}" || "$(identity "$parent")" != "${ids[$parent]}" ) ]]; then continue; fi
+              if absent "$p"; then cleanup_results[$role]=already-absent; continue; fi
+              if (( !release_safe )); then cleanup_results[$role]=manager-unproved; continue; fi
+              if [[ -z "${ids[$p]}" || "$(identity "$p")" != "${ids[$p]}" ]] || ! sudo -n /usr/bin/test ! -L "$p"; then continue; fi
+              cleanup_results[$role]=removal-failed
+              if [[ "${types[$p]}" == directory ]]; then
+                sudo -n /usr/bin/rmdir -- "$p" 2>/dev/null && cleanup_results[$role]=removed
+              else
+                sudo -n /usr/bin/test -f "$p" && sudo -n /usr/bin/unlink "$p" 2>/dev/null && cleanup_results[$role]=removed
+              fi
+            done
+            if [[ -n "$owned_uid" ]]; then
+              cleanup_results[user]=manager-unproved
+              if ((release_safe)); then
+                current=$(getent passwd bookstore-fixture); n=$?
+                if ((n==2)); then cleanup_results[user]=already-absent
+                elif ((n==0)) && [[ "$(cut -d: -f3 <<< "$current")" == "$owned_uid" && "$owned_uid" =~ ^[0-9]+$ ]]; then
+                  cleanup_results[user]=removal-failed
+                  if sudo -n /usr/sbin/userdel bookstore-fixture >/dev/null 2>&1; then cleanup_results[user]=removed; fi
+                else cleanup_results[user]=identity-unproved; fi
+              fi
+            fi
+            if [[ -n "$owned_gid" ]]; then
+              cleanup_results[group]=manager-unproved
+              if ((release_safe)); then
+                current=$(getent group bookstore-fixture); n=$?
+                if ((n==2)); then cleanup_results[group]=already-absent
+                elif ((n==0)) && [[ "$(cut -d: -f3 <<< "$current")" == "$owned_gid" && "$owned_gid" =~ ^[0-9]+$ ]]; then
+                  cleanup_results[group]=removal-failed
+                  if sudo -n /usr/sbin/groupdel bookstore-fixture >/dev/null 2>&1; then cleanup_results[group]=removed; fi
+                else cleanup_results[group]=identity-unproved; fi
+              fi
+            fi
+            if [[ -e "$raw" ]]; then
+              cleanup_results[raw-receipt]=removal-failed
+              if [[ ! -L "$raw" && -O "$raw" ]] && /usr/bin/unlink "$raw"; then cleanup_results[raw-receipt]=removed; fi
+            fi
+            for n in "${cleanup_results[@]}"; do
+              case "$n" in not-created|not-present|already-absent|removed|quiet) ;; *) safe=0;; esac
+            done
+            {
+              printf '{"classification":"temporary-runner-custody","phase":"%s","serviceResult":"%s","cleanupProven":%s,"durableRetention":false,"resources":{' "$phase" "$result" "$(if ((safe)); then echo true; else echo false; fi)"
+              local sep=
+              for role in "${!cleanup_results[@]}"; do printf '%s"%s":"%s"' "$sep" "$role" "${cleanup_results[$role]}"; sep=,; done
+              printf '}}\n'
+            } > "$out/${prefix}-cleanup.json"
+            if ((!safe)); then exit 1; fi
+            exit "$rc"
+          }
+          trap cleanup EXIT
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(cat /proc/1/comm)" = systemd
+          test "$(systemctl --version | sed -n '1s/^systemd \([0-9]*\) .*/\1/p')" = 255
+          test -f /sys/fs/cgroup/cgroup.controllers
+          for p in "$fragment" "$root" "$dest"; do absent "$p"; done
+          test "$(systemctl show -p LoadState --value "$unit")" = not-found
+          for db in passwd group; do
+            lookup=0
+            getent "$db" bookstore-fixture >/dev/null 2>&1 || lookup=$?
+            [[ "$lookup" == 2 ]]
+          done
+          manager_quiet
+          test "$(git -C ops-candidate rev-parse HEAD)" = "$OPS_SHA"
+          test -z "$(git -C ops-candidate status --porcelain --untracked-files=all)"
+          sudo -n /usr/bin/true
+          phase=owned-service-provisioning
+          sudo -n /usr/sbin/groupadd --system bookstore-fixture
+          owned_gid=unproved
+          owned_gid=$(getent group bookstore-fixture | cut -d: -f3) || { owned_gid=unproved; exit 1; }
+          [[ "$owned_gid" =~ ^[0-9]+$ ]] || { owned_gid=unproved; exit 1; }
+          sudo -n /usr/sbin/useradd --system --gid bookstore-fixture --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin bookstore-fixture
+          owned_uid=unproved
+          owned_uid=$(id -u bookstore-fixture) || { owned_uid=unproved; exit 1; }
+          [[ "$owned_uid" =~ ^[0-9]+$ ]] || { owned_uid=unproved; exit 1; }
+          make_dir "$root" 0755
+          make_dir "$root/releases" 0755
+          make_dir "$dest" 0755
+          for p in "$dest/node" "$dest/node/bin"; do make_dir "$p" 0755; done
+          for p in "$dest/input" "$dest/code" "$dest/code/scripts" "$dest/code/ops" "$dest/code/ops/fixture-staging"; do make_dir "$p" 0700; done
+          source_node=$(realpath "$(command -v node)")
+          test "$("$source_node" --version)" = v24.19.0
+          install_file "$source_node" "$node" 0555
+          sudo -n /usr/bin/cmp -s -- "$source_node" "$node"
+          for file in rehearse-fixture-staging.mjs package-staging-demo.mjs; do
+            install_file "ops-candidate/scripts/$file" "$dest/code/scripts/$file" 0400
+          done
+          install_file "$template" "$dest/code/ops/fixture-staging/$unit" 0400
+          staged_fragment=$(sudo -n /usr/bin/mktemp /etc/systemd/system/.bookstore-fixture.XXXXXXXX)
+          [[ "$staged_fragment" =~ ^/etc/systemd/system/\.bookstore-fixture\.[A-Za-z0-9]+$ ]]
+          staged_identity=$(identity "$staged_fragment")
+          sudo -n /usr/bin/cp -- "$template" "$staged_fragment"
+          sudo -n /usr/bin/chmod 0444 "$staged_fragment"
+          [[ "$(identity "$staged_fragment")" == "$staged_identity" ]]
+          sudo -n /usr/bin/ln -T -- "$staged_fragment" "$fragment"
+          unit_identity=$staged_identity
+          sudo -n /usr/bin/unlink "$staged_fragment"; staged_fragment=
+          if [[ "$kind" == preliminary ]]; then
+            for p in staging-demo.tar.gz staging-demo.receipt.json attestation.json; do install_file "$base/probe-placeholder" "$dest/input/$p" 0400; done
+          else
+            phase=trusted-runner-handoff
+            [[ -f "$archive" && ! -L "$archive" && -f "$manifest" && ! -L "$manifest" ]]
+            boot=$(< /proc/sys/kernel/random/boot_id)
+            python3 -I - "$base" "$boot" <<'PY'
+          import datetime, hashlib, json, os, sys
+          from pathlib import Path
+          base = Path(sys.argv[1]); e = base / 'evidence'; h = base / 'private-handoff'
+          def digest(path):
+              with path.open('rb') as f: return hashlib.file_digest(f, 'sha256').hexdigest()
+          accepted = json.loads((e / 'harness-receipt.json').read_bytes())
+          inventory = json.loads((e / 'package-inventory.json').read_bytes())
+          archive = h / 'staging-demo.tar.gz'; builder = h / 'staging-demo.receipt.json'
+          assert accepted['result'] == 'PASS' and accepted['checks']['temporaryHandoff'] is True
+          assert accepted['appSha'] == inventory['appSha'] == os.environ['APP_SHA']
+          assert inventory['appTree'] == '5cdf19629fe743ae495465b88f3d194a3cebafbe'
+          assert archive.stat().st_size == inventory['archiveSizeBytes']
+          assert digest(archive) == inventory['sha256']
+          assert digest(builder) == inventory['builderReceiptSha256']
+          now = datetime.datetime.now(datetime.timezone.utc)
+          expires = (now + datetime.timedelta(minutes=10)).isoformat(timespec='milliseconds').replace('+00:00','Z')
+          obj = dict(schemaVersion=1, mode='ephemeral-runner', sourceSha=inventory['appSha'], sourceTree=inventory['appTree'],
+                     archiveSha256=inventory['sha256'], receiptSha256=digest(builder), archiveSizeBytes=inventory['archiveSizeBytes'],
+                     relocatedAcceptance='PASS', custody='runner-local-temporary', expiresUtc=expires,
+                     runner=dict(repository=os.environ['GITHUB_REPOSITORY'], ref=os.environ['GITHUB_REF'], runId=os.environ['GITHUB_RUN_ID'], attempt=os.environ['GITHUB_RUN_ATTEMPT'], bootId=sys.argv[2]))
+          (base / 'attestation.json').write_text(json.dumps(obj), encoding='utf-8')
+          PY
+            pin=$(sha256sum "$base/attestation.json" | cut -d' ' -f1)
+            install_file "$archive" "$dest/input/staging-demo.tar.gz" 0400
+            install_file "$manifest" "$dest/input/staging-demo.receipt.json" 0400
+            install_file "$base/attestation.json" "$dest/input/attestation.json" 0400
+          fi
+          sudo -n /usr/sbin/runuser -u bookstore-fixture -- /usr/bin/test -x "$node"
+          for p in "$dest/input" "$dest/input/staging-demo.receipt.json" "$dest/input/staging-demo.tar.gz" "$dest/input/attestation.json"; do
+            denied=0
+            sudo -n /usr/sbin/runuser -u bookstore-fixture -- /usr/bin/test -r "$p" || denied=$?
+            test "$denied" = 1
+          done
+          for p in "$node" "$fragment" "$root" "$root/releases" "$dest" "$dest/code"; do
+            denied=0
+            sudo -n /usr/sbin/runuser -u bookstore-fixture -- /usr/bin/test -w "$p" || denied=$?
+            test "$denied" = 1
+          done
+          printf '{"runtimeReadDeniedForPrivateInputs":true,"runtimeWriteDeniedForUnitSelectionNodeAndCode":true}\n' > "$out/${prefix}-access.json"
+          timeout 8s sudo -n /usr/bin/systemctl daemon-reload
+          service_rc=0
+          if [[ "$kind" == preliminary ]]; then
+            phase=path-diagnostic
+            timeout --foreground --signal=TERM --kill-after=5s 20s sudo -n /usr/bin/env -i PATH=/usr/bin:/bin LANG=C \
+              "$node" "$dest/code/scripts/rehearse-fixture-staging.mjs" --diagnose-host-paths \
+              --archive "$dest/input/staging-demo.tar.gz" --receipt "$dest/input/staging-demo.receipt.json" \
+              --attestation "$dest/input/attestation.json" > "$raw" 2>&1 || service_rc=$?
+          else
+            phase=systemd-rehearsal
+            activation_possible=1
+            timeout --foreground --signal=TERM --kill-after=25s 120s sudo -n /usr/bin/env -i PATH=/usr/bin:/bin LANG=C \
+              GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted GITHUB_REPOSITORY="$GITHUB_REPOSITORY" \
+              GITHUB_REF="$GITHUB_REF" GITHUB_RUN_ID="$GITHUB_RUN_ID" GITHUB_RUN_ATTEMPT="$GITHUB_RUN_ATTEMPT" \
+              "$node" "$dest/code/scripts/rehearse-fixture-staging.mjs" --mode ephemeral-runner \
+              --archive "$dest/input/staging-demo.tar.gz" --receipt "$dest/input/staging-demo.receipt.json" \
+              --attestation "$dest/input/attestation.json" --attestation-sha256 "$pin" > "$raw" 2>&1 || service_rc=$?
+          fi
+          python3 -I - "$out" "$raw" "$prefix" "$service_rc" <<'PY'
+          import json, re, sys
+          from pathlib import Path
+          out, path = map(Path, sys.argv[1:3]); prefix=sys.argv[3]; rc=int(sys.argv[4]); obj={}
+          with path.open('rb') as f: raw = f.read(128 * 1024 + 1)
+          try:
+              obj=json.loads(raw)
+              if len(raw)>128*1024 or type(obj) is not dict or obj.get('schemaVersion')!=1: raise ValueError()
+              if re.search(rb'postgres(?:ql)?://|-----BEGIN .*PRIVATE KEY-----|"(?:password|credential|connectionString|storageState|environmentDump|rawLogs|base64)"\s*:', raw, re.I): raise ValueError()
+              if prefix=='preliminary' and (set(obj)-{'schemaVersion','result','serviceActivationAttempted','failure','pathDiagnostic'} or obj.get('result') not in {'host-path-preflight-pass','host-path-preflight-rejected'} or obj.get('serviceActivationAttempted') is not False): raise ValueError()
+              if 'pathDiagnostic' in obj:
+                  diag=obj['pathDiagnostic']
+                  owner={'root','non-root','unknown'}
+                  kind={'directory','regular-file','symbolic-link','other','unknown'}
+                  access={'not-group-or-other-writable','group-writable','other-writable','group-and-other-writable','unknown'}
+                  checks={
+                      'invocation':{'host-path-diagnostic'} if prefix=='preliminary' else {'ephemeral-rehearsal'},
+                      'role':{'attestation-record','builder-receipt','runtime-archive','fixture-base','release-parent','node-executable','systemd-fragment','rehearsal-lock'},
+                      'component':{'target','ancestor'}, 'ownership':owner, 'expectedOwnership':{'root'},
+                      'type':kind, 'expectedType':{'directory','regular-file'}, 'mode':access,
+                      'expectedMode':{'not-group-or-other-writable'},
+                      'predicate':{'absolute-path','realpath-equals-input','realpath-available','lstat-available','root-owned','no-group-or-other-write','directory','regular-file','no-symbolic-link'},
+                  }
+                  if type(diag) is not dict or set(diag)!=set(checks)|{'depth','failureCode'} or any(diag[k] not in vals for k,vals in checks.items()): raise ValueError()
+                  if type(diag['depth']) is not int or not 0<=diag['depth']<=64 or (diag['component']=='target')!=(diag['depth']==0): raise ValueError()
+                  if diag['failureCode']!=f"trusted-path-{diag['predicate']}-failed": raise ValueError()
+          except (ValueError, KeyError, RecursionError, TypeError):
+              obj=dict(schemaVersion=1,result='service-evidence-unavailable')
+          obj['observedProcessExit']=rc
+          (out/f'{prefix}-receipt.json').write_text(json.dumps(obj)+'\n', encoding='utf-8')
+          expected = obj.get('result')=='host-path-preflight-pass' if prefix=='preliminary' else obj.get('result')=='pass' and obj.get('cleanup') is True
+          if rc!=0 or not expected: raise SystemExit('Owned preflight or service validation did not pass.')
+          PY
+          result=pass
+          phase=verified
+          OWNED_SERVICE
+          /usr/bin/bash "$base/owned-service.sh" preliminary
+      - name: Install the frozen application dependencies
+        id: dependencies
+        working-directory: app
+        timeout-minutes: 4
+        run: pnpm install --frozen-lockfile --store-dir "$RUNNER_TEMP/fixture-systemd-recovery/build-store" >/dev/null 2>&1
+      - name: Unsuppressed frozen dependency audit
+        id: audit
+        working-directory: app
+        timeout-minutes: 2
+        run: |
+          umask 077
+          base="$RUNNER_TEMP/fixture-systemd-recovery"
+          rc=0
+          pnpm audit --json > "$base/audit-raw.json" 2>/dev/null || rc=$?
+          python3 -I - "$base" "$rc" <<'PY'
+          import json, sys
+          from pathlib import Path
+          root=Path(sys.argv[1]); src=root/'audit-raw.json'; rc=int(sys.argv[2])
+          receipt={'unsuppressed': True, 'exitStatus': rc, 'result':'FAIL'}
+          try:
+              with src.open('rb') as f: raw=f.read(1024*1024+1)
+              if len(raw)>1024*1024: raise ValueError()
+              meta=json.loads(raw)['metadata']; counts=meta['vulnerabilities']; total=meta['totalDependencies']
+              if set(counts)!={'info','low','moderate','high','critical'} or type(total) is not int or not 1<=total<=10000 or not all(type(v) is int and 0<=v<=10000 for v in counts.values()): raise ValueError()
+              receipt.update(advisories=counts, totalDependencies=total)
+              if rc==0 and total==687 and not any(counts.values()): receipt['result']='PASS'
+          except (ValueError,KeyError,TypeError,RecursionError):
+              receipt['failure']='audit-result-unavailable'
+          finally:
+              src.unlink()
+          (root/'audit-receipt.json').write_text(json.dumps(receipt)+'\n',encoding='utf-8')
+          if receipt['result']!='PASS': raise SystemExit('Required unsuppressed audit did not pass.')
+          PY
+      - name: Run only the focused package tests
+        id: focused
+        working-directory: app
+        timeout-minutes: 2
+        run: pnpm exec vitest run tests/unit/release-package.test.ts >/dev/null 2>&1
+      - name: Build the fixture storefront
+        id: build
+        working-directory: app
+        timeout-minutes: 4
+        run: pnpm build >/dev/null 2>&1
+      - name: Install pinned Playwright Chromium and its OS requirements
+        id: chromium
+        working-directory: app
+        timeout-minutes: 4
+        run: |
+          export PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/fixture-systemd-recovery/chromium-cache"
+          timeout --kill-after=10s 210s pnpm exec playwright install --only-shell chromium >/dev/null 2>&1
+      - name: Build, verify, relocate and test the package
+        id: harness
+        working-directory: app
+        timeout-minutes: 15
+        env:
+          STARTED: ${{ steps.hosted.outputs.started }}
+        run: |
+          [[ "$STARTED" =~ ^[0-9]+$ ]]
+          # Leave time to terminate owned children and stage the receipt.
+          remaining=$((26 * 60 - ($(date +%s) - STARTED) - 60))
+          if (( remaining <= 0 )); then
+            echo 'No harness time remains within the job budget.'
+            exit 1
+          fi
+          if (( remaining > 13 * 60 )); then remaining=$((13 * 60)); fi
+          timeout --foreground --signal=TERM --kill-after=60s "${remaining}s" env -i \
+            PATH="$PATH" HOME="$HOME" RUNNER_TEMP="$RUNNER_TEMP" TMPDIR="$RUNNER_TEMP" \
+            GITHUB_ACTIONS=true RUNNER_OS="$RUNNER_OS" RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" \
+            GITHUB_REPOSITORY="$GITHUB_REPOSITORY" GITHUB_REF="$GITHUB_REF" GITHUB_RUN_ATTEMPT="$GITHUB_RUN_ATTEMPT" \
+            DATA_SOURCE=fixture CI=true NEXT_TELEMETRY_DISABLED=1 \
+            PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/fixture-systemd-recovery/chromium-cache" \
+            APP_SHA="$APP_SHA" EXPERIMENT_SHA="$EXPERIMENT_SHA" \
+            EVIDENCE_DIR="$RUNNER_TEMP/fixture-systemd-recovery/evidence" \
+            node "$RUNNER_TEMP/fixture-systemd-recovery/fixture-systemd-recovery.mjs"
+      - name: Rehearse actual systemd recovery with temporary runner custody
+        id: service
+        timeout-minutes: 5
+        run: /usr/bin/bash "$RUNNER_TEMP/fixture-systemd-recovery/owned-service.sh" rehearsal
+
+      - name: Stage only bounded, sanitized JSON evidence and outcomes
+        id: stage
+        if: ${{ always() && !cancelled() && steps.prepare.outcome == 'success' }}
+        timeout-minutes: 1
+        env:
+          HOSTED: ${{ steps.hosted.outcome }}
+          EXPERIMENT: ${{ steps.experiment.outcome }}
+          APPLICATION: ${{ steps.application.outcome }}
+          OPERATIONS: ${{ steps.operations.outcome }}
+          PRELIMINARY: ${{ steps.preliminary.outcome }}
+          PREREQUISITES: ${{ steps.prerequisites.outcome }}
+          AUDIT: ${{ steps.audit.outcome }}
+          SERVICE: ${{ steps.service.outcome }}
+          PREPARE: ${{ steps.prepare.outcome }}
+          PREPARE_IDENTITY: ${{ steps.prepare.outputs.owned_identity }}
+          PNPM: ${{ steps.pnpm.outcome }}
+          NODE: ${{ steps.node.outcome }}
+          DEPENDENCIES: ${{ steps.dependencies.outcome }}
+          FOCUSED: ${{ steps.focused.outcome }}
+          BUILD: ${{ steps.build.outcome }}
+          CHROMIUM: ${{ steps.chromium.outcome }}
+          HARNESS: ${{ steps.harness.outcome }}
+        run: |
+          umask 077
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          from pathlib import Path
+
+          root = Path(os.environ['RUNNER_TEMP']) / 'fixture-systemd-recovery'
+          if root.is_symlink() or not root.is_dir():
+              raise SystemExit('Unproved evidence root.')
+          s=root.stat()
+          if s.st_uid!=os.getuid() or f'{s.st_dev}:{s.st_ino}:{s.st_uid}'!=os.environ['PREPARE_IDENTITY']:
+              raise SystemExit('Unproved evidence root identity.')
+          handoff = root / 'private-handoff'
+          custody = {'handoff':'not-created','runner-attestation':'not-created','probe-placeholder':'not-created','service-wrapper':'not-created'}
+          if handoff.exists() or handoff.is_symlink():
+              custody['handoff']='identity-unproved'
+              if not handoff.is_symlink() and handoff.is_dir() and handoff.stat().st_uid == os.getuid():
+                  try:
+                      custody['handoff']='left-untouched'
+                      files=list(handoff.iterdir())
+                      if all(p.name in ('staging-demo.tar.gz','staging-demo.receipt.json') and not p.is_symlink() and p.is_file() and p.stat().st_uid==os.getuid() and p.stat().st_nlink==1 for p in files):
+                          for p in files: p.unlink()
+                          handoff.rmdir()
+                          custody['handoff']='removed'
+                  except OSError:
+                      custody['handoff']='removal-failed'
+          for role,name in (('runner-attestation','attestation.json'),('probe-placeholder','probe-placeholder'),('service-wrapper','owned-service.sh')):
+              p=root/name
+              if p.exists() or p.is_symlink():
+                  custody[role]='identity-unproved'
+                  if p.is_file() and not p.is_symlink() and p.stat().st_uid==os.getuid() and p.stat().st_nlink==1:
+                      try:
+                          p.unlink()
+                          custody[role]='removed'
+                      except OSError:
+                          custody[role]='removal-failed'
+          custody_ok=all(v in ('removed','not-created') for v in custody.values())
+          (root/'runner-custody-cleanup.json').write_text(json.dumps({'cleanupProven':custody_ok, 'resources':custody})+'\n',encoding='utf-8')
+          upload = root / 'upload'
+          upload.mkdir()
+          source = root / 'evidence'
+          outcomes = ('HOSTED', 'EXPERIMENT', 'APPLICATION', 'PREPARE', 'PNPM', 'NODE',
+                      'DEPENDENCIES', 'FOCUSED', 'BUILD', 'CHROMIUM', 'HARNESS', 'OPERATIONS', 'PREREQUISITES', 'AUDIT', 'SERVICE', 'PRELIMINARY')
+          allowed = {'success', 'failure', 'cancelled', 'skipped'}
+          def outcome(key):
+              value = os.environ.get(key, '')
+              return value if value in allowed else 'not_run'
+
+          receipt = {
+              'appSha': os.environ['APP_SHA'],
+              'operationsSha': os.environ['OPS_SHA'],
+              'runId': os.environ['GITHUB_RUN_ID'],
+              'attempt': os.environ['GITHUB_RUN_ATTEMPT'],
+              'experimentSha': os.environ['EXPERIMENT_SHA'],
+              'steps': {key.lower(): outcome(key) for key in outcomes},
+              'files': {},
+          }
+          if not all(re.fullmatch('[0-9a-f]{40}', receipt[key]) for key in ('appSha', 'operationsSha', 'experimentSha')):
+              raise SystemExit('Unexpected revision format.')
+
+          def invalid_constant(_value):
+              raise ValueError('Non-JSON numeric constant')
+
+          prohibited = re.compile(r'postgres(?:ql)?://|-----BEGIN .*PRIVATE KEY-----|"(?:password|credential|connectionString|storageState|environmentDump|rawLogs|base64)"\s*:', re.I)
+          for name in ('harness-receipt.json', 'package-inventory.json', 'runtime-evidence.json', 'service-receipt.json', 'service-cleanup.json', 'service-access.json', 'preflight.json', 'audit-receipt.json','preliminary-receipt.json', 'preliminary-access.json', 'preliminary-cleanup.json', 'runner-custody-cleanup.json'):
+              path = (root if name in ('preflight.json', 'audit-receipt.json','preliminary-receipt.json', 'preliminary-access.json', 'preliminary-cleanup.json', 'runner-custody-cleanup.json')                             else source) / name
+              status = 'missing'
+              if path.exists() or path.is_symlink():
+                  status = 'rejected'
+                  if not source.is_symlink() and not path.is_symlink() and path.is_file():
+                      try:
+                          limit = 16 * 1024 * 1024 if name == 'package-inventory.json' else 128 * 1024
+                          with path.open('rb') as handle:
+                              raw = handle.read(limit + 1)
+                          if len(raw) <= limit:
+                              text = raw.decode('utf-8')
+                              parsed = json.loads(text, parse_constant=invalid_constant)
+                              if isinstance(parsed, dict) and not prohibited.search(text):
+                                  (upload / name).write_bytes(raw)
+                                  status = 'retained'
+                      except (OSError, ValueError, RecursionError):
+                          pass
+              receipt['files'][name] = status
+          (upload / 'workflow-receipt.json').write_text(json.dumps(receipt) + '\n', encoding='utf-8')
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
+              output.write('safe_upload=true\n')
+          if not custody_ok:
+              raise SystemExit('Runner-custody cleanup not proved.')
+          if receipt['steps']['service'] == 'success' and any(x != 'retained' for x in receipt['files'].values()):
+              raise SystemExit('Expected successful package validation evidence is incomplete.')
+          if receipt['steps']['harness'] == 'failure' and receipt['files']['harness-receipt.json'] != 'retained':
+              raise SystemExit('Expected fixed harness failure receipt was unavailable.')
+          PY
+      - name: Upload JSON receipts only, never the package archive
+        if: ${{ always() && !cancelled() && steps.stage.outputs.safe_upload == 'true' }}
+        timeout-minutes: 1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fixture-systemd-recovery-evidence
+          path: |
+            ${{ runner.temp }}/fixture-systemd-recovery/upload/workflow-receipt.json
+            ${{ runner.temp }}/fixture-systemd-recovery/upload/harness-receipt.json
+            ${{ runner.temp }}/fixture-systemd-recovery/upload/package-inventory.json
+            ${{ runner.temp }}/fixture-systemd-recovery/upload/runtime-evidence.json
+            ${{ runner.temp }}/fixture-systemd-recovery/upload/service-receipt.json
+            ${{ runner.temp }}/fixture-systemd-recovery/upload/service-cleanup.json
+            ${{ runner.temp }}/fixture-systemd-recovery/upload/service-access.json
+            ${{ runner.temp }}/fixture-systemd-recovery/upload/preflight.json
+            ${{ runner.temp }}/fixture-systemd-recovery/upload/audit-receipt.json
+            ${{ runner.temp }}/fixture-systemd-recovery/upload/preliminary-receipt.json
+            ${{ runner.temp }}/fixture-systemd-recovery/upload/preliminary-access.json
+            ${{ runner.temp }}/fixture-systemd-recovery/upload/preliminary-cleanup.json
+            ${{ runner.temp }}/fixture-systemd-recovery/upload/runner-custody-cleanup.json
+          if-no-files-found: error
+          retention-days: 3
