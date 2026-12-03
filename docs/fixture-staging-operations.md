@@ -18,6 +18,12 @@ This procedure is for one approved disposable Ubuntu 24.04 x64 systemd host and 
 
 The authorized experiment uses `--mode ephemeral-runner --archive ABS --receipt ABS --attestation ABS --attestation-sha256 SHA256`. That CLI takes a distinct, short-lived runner-local record bound to the exact repository, branch, run, attempt, and boot identity. The explicit mode and externally supplied-to-the-process reference digest are required; GitHub environment variables alone do not select or authorize the mode. Never reuse this command or an ephemeral record in the independent operational procedure below.
 
+### Preliminary hosted path checks
+
+Before spending build resources on the authorized follow-up, run the harness’s diagnostic-only `--diagnose-host-paths --archive ABS --receipt ABS --attestation ABS` invocation against the intended root-controlled layout and owned, disposable private input placeholders. This checks path and host prerequisites; it does not accept an archive, select a release, or start the service. The completed-artifact run must repeat all normal trust and verification checks. Stop on rejection and record only fixed path-role and predicate classifications, not raw paths, account names, or command output.
+
+Record cleanup separately for each owned resource. Distinguish not created, removal verified, and cleanup not proven; neither a missing receipt nor runner disposal establishes what happened to individual resources. Never remove or stop a resource whose ownership is uncertain.
+
 ## Service boundary
 
 Use the [reviewed unit template](../ops/fixture-staging/bookstore-fixture.service) only on the disposable target after validating it with that systemd version. The dedicated `bookstore-fixture` user/group must be unprivileged, with no write access to Node, the unit, its configuration, the verified release directory, or the selector. Do not permit an existing unrelated unit or account to be adopted. Keep the root-controlled selector stable while the service runs. No boot enablement, global service policy changes, or unreviewed overrides.

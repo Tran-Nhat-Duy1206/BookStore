@@ -7,8 +7,10 @@ import {
   assertReady,
   ephemeralEvidenceLabels,
   inspectTar,
+  parseHostPathDiagnosticArgs,
   parseRehearsalArgs,
   rehearse,
+  trustedPath,
   validateEphemeralTrust,
   validateReceipt,
   validateTrust,
@@ -834,4 +836,262 @@ describe("service rehearsal orchestration (no live activation)", () => {
     expect(fixture.start).toHaveBeenCalledOnce();
     expect(fixture.ready).toHaveBeenCalledOnce();
   });
+});
+
+const diagnosticArgs = [
+  "--diagnose-host-paths",
+  "--archive",
+  "/fixture/one",
+  "--receipt",
+  "/fixture/two",
+  "--attestation",
+  "/fixture/three",
+];
+const diagnosticInvocation = "host-path-diagnostic";
+const diagnosticRole = "runtime-archive";
+const ancestorPath = `/${syntheticPrivate}`;
+const archivePath = `${ancestorPath}/archive`;
+
+function pathEntry(
+  type: "dir" | "file" | "link" | "other",
+  uid = 0,
+  mode = 0o755,
+) {
+  return {
+    uid,
+    mode,
+    isDirectory: () => type === "dir",
+    isFile: () => type === "file",
+    isSymbolicLink: () => type === "link",
+  };
+}
+
+function simulatedPathIO(
+  ancestor = pathEntry("dir"),
+  target = pathEntry("file", 0, 0o400),
+) {
+  return {
+    lstat: vi.fn(async (path: string) =>
+      path === "/"
+        ? pathEntry("dir")
+        : path === ancestorPath
+          ? ancestor
+          : target,
+    ),
+    realpath: vi.fn(async (path: string) => path),
+  };
+}
+
+describe("diagnostic-only host path invocation", () => {
+  it("accepts only the separate read-only flag and not the main rehearsal parser", () => {
+    expect(parseHostPathDiagnosticArgs(diagnosticArgs)).toEqual({
+      archive: "/fixture/one",
+      receipt: "/fixture/two",
+      attestation: "/fixture/three",
+    });
+    expect(() => parseRehearsalArgs(diagnosticArgs)).toThrow();
+  });
+
+  it.each([
+    ["activation mode", ["--mode", "ephemeral-runner", ...diagnosticArgs]],
+    ["trailing argument", [...diagnosticArgs, "--activate"]],
+    ["missing attestation", diagnosticArgs.slice(0, -2)],
+    ["relative input", [...diagnosticArgs.slice(0, -1), "relative-dummy"]],
+  ])("rejects %s", (_label, args) => {
+    expect(() => parseHostPathDiagnosticArgs(args)).toThrow(
+      "Invalid host path diagnostic arguments.",
+    );
+  });
+});
+
+describe("trusted path guard diagnostics", () => {
+  it("accepts only root-owned safe components and checks final canonical identity", async () => {
+    const io = simulatedPathIO();
+    await expect(
+      trustedPath(archivePath, false, diagnosticRole, diagnosticInvocation, io),
+    ).resolves.toBeUndefined();
+    expect(io.lstat.mock.calls).toEqual([["/"], [ancestorPath], [archivePath]]);
+    expect(io.realpath).toHaveBeenCalledWith(archivePath);
+    await expect(
+      trustedPath(
+        ancestorPath,
+        true,
+        "release-parent",
+        diagnosticInvocation,
+        io,
+      ),
+    ).resolves.toBeUndefined();
+  });
+
+  it.each([
+    [
+      "non-root owner",
+      pathEntry("dir", 9821),
+      "root-owned",
+      "non-root",
+      "directory",
+      "not-group-or-other-writable",
+    ],
+    [
+      "group write",
+      pathEntry("dir", 0, 0o775),
+      "no-group-or-other-write",
+      "root",
+      "directory",
+      "group-writable",
+    ],
+    [
+      "other write",
+      pathEntry("dir", 0, 0o757),
+      "no-group-or-other-write",
+      "root",
+      "directory",
+      "other-writable",
+    ],
+    [
+      "group and other write",
+      pathEntry("dir", 0, 0o777),
+      "no-group-or-other-write",
+      "root",
+      "directory",
+      "group-and-other-writable",
+    ],
+    [
+      "wrong ancestor type",
+      pathEntry("file"),
+      "directory",
+      "root",
+      "regular-file",
+      "not-group-or-other-writable",
+    ],
+    [
+      "symbolic-link ancestor",
+      pathEntry("link", 0, 0o777),
+      "no-symbolic-link",
+      "root",
+      "symbolic-link",
+      "group-and-other-writable",
+    ],
+  ])(
+    "classifies %s without inspecting descendants or emitting raw values",
+    async (_label, stat, predicate, ownership, type, mode) => {
+      const io = simulatedPathIO(stat);
+      const failure = await trustedPath(
+        archivePath,
+        false,
+        diagnosticRole,
+        diagnosticInvocation,
+        io,
+      ).catch((error: unknown) => error);
+      expect(failure).toMatchObject({
+        pathDiagnostic: {
+          invocation: diagnosticInvocation,
+          role: diagnosticRole,
+          component: "ancestor",
+          depth: 1,
+          ownership,
+          expectedOwnership: "root",
+          type,
+          expectedType: "directory",
+          mode,
+          expectedMode: "not-group-or-other-writable",
+          predicate,
+          failureCode: `trusted-path-${predicate}-failed`,
+        },
+      });
+      expect(JSON.stringify(failure)).not.toContain(syntheticPrivate);
+      expect(String(failure)).not.toContain(syntheticPrivate);
+      expect(io.lstat.mock.calls).toEqual([["/"], [ancestorPath]]);
+      expect(io.realpath).not.toHaveBeenCalled();
+    },
+  );
+
+  it("classifies invalid target type at depth zero", async () => {
+    const io = simulatedPathIO(pathEntry("dir"), pathEntry("other"));
+    await expect(
+      trustedPath(
+        archivePath,
+        false,
+        "attestation-record",
+        "ephemeral-rehearsal",
+        io,
+      ),
+    ).rejects.toMatchObject({
+      pathDiagnostic: {
+        invocation: "ephemeral-rehearsal",
+        role: "attestation-record",
+        component: "target",
+        depth: 0,
+        type: "other",
+        expectedType: "regular-file",
+        predicate: "regular-file",
+      },
+    });
+  });
+
+  it("rejects noncanonical absolute forms without resolving links or reading path metadata", async () => {
+    const io = simulatedPathIO();
+    await expect(
+      trustedPath(
+        `${ancestorPath}/../archive`,
+        false,
+        diagnosticRole,
+        diagnosticInvocation,
+        io,
+      ),
+    ).rejects.toMatchObject({
+      pathDiagnostic: {
+        component: "target",
+        depth: 0,
+        predicate: "realpath-equals-input",
+      },
+    });
+    expect(io.lstat).not.toHaveBeenCalled();
+    expect(io.realpath).not.toHaveBeenCalled();
+  });
+
+  it("does not serialize the filesystem error or its path and code", async () => {
+    const io = simulatedPathIO();
+    io.lstat.mockRejectedValueOnce(
+      Object.assign(new Error(syntheticPrivate), {
+        path: archivePath,
+        code: syntheticPrivate,
+      }),
+    );
+    const failure = await trustedPath(
+      archivePath,
+      false,
+      diagnosticRole,
+      diagnosticInvocation,
+      io,
+    ).catch((error: unknown) => error);
+    expect(failure).toMatchObject({
+      pathDiagnostic: {
+        component: "ancestor",
+        depth: 2,
+        type: "unknown",
+        mode: "unknown",
+        ownership: "unknown",
+        predicate: "lstat-available",
+      },
+    });
+    expect(JSON.stringify(failure)).not.toContain(syntheticPrivate);
+    expect(String(failure)).not.toContain(syntheticPrivate);
+  });
+});
+
+it("binds follow-up runner attestation to its one additional exact ref", () => {
+  const { record, receiptBytes } = runnerFixture();
+  const ref = "refs/heads/experiment/fixture-systemd-recovery-followup";
+  const followup = { ...runnerIdentity, ref };
+  expect(
+    verifyRunner({ ...record, runner: followup }, receiptBytes, followup),
+  ).toEqual(receipt());
+  expect(() =>
+    verifyRunner({ ...record, runner: followup }, receiptBytes, runnerIdentity),
+  ).toThrow();
+  const other = { ...runnerIdentity, ref: `${ref}-other` };
+  expect(() =>
+    verifyRunner({ ...record, runner: other }, receiptBytes, other),
+  ).toThrow();
 });

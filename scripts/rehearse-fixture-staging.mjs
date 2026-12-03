@@ -20,7 +20,7 @@ import {
 } from "node:fs/promises";
 import { request } from "node:http";
 import { createServer } from "node:net";
-import { dirname, isAbsolute, join, posix } from "node:path";
+import { isAbsolute, join, posix } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -74,7 +74,10 @@ const MAX_TAR = 1024 * 1024 * 1024;
 const HEX40 = /^[a-f0-9]{40}$/;
 const HEX64 = /^[a-f0-9]{64}$/;
 const EPHEMERAL_REPOSITORY = "Tran-Nhat-Duy1206/BookStore";
-const EPHEMERAL_REF = "refs/heads/experiment/fixture-systemd-recovery";
+const EPHEMERAL_REFS = [
+  "refs/heads/experiment/fixture-systemd-recovery",
+  "refs/heads/experiment/fixture-systemd-recovery-followup",
+];
 const EPHEMERAL_MODE = "ephemeral-runner";
 const EPHEMERAL_CUSTODY = "runner-local-temporary";
 const EPHEMERAL_EXPIRY_MS = 30 * 60 * 1000;
@@ -341,7 +344,7 @@ function isEphemeralRunner(runner) {
   return (
     sameKeys(runner, RUNNER_KEYS) &&
     runner.repository === EPHEMERAL_REPOSITORY &&
-    runner.ref === EPHEMERAL_REF &&
+    EPHEMERAL_REFS.includes(runner.ref) &&
     typeof runner.runId === "string" &&
     /^[1-9][0-9]{0,19}$/u.test(runner.runId) &&
     runner.attempt === "1" &&
@@ -712,21 +715,127 @@ async function exists(path) {
     throw error;
   }
 }
-async function trustedPath(path, directory) {
+const PATH_ROLES = [
+  "acceptance-record",
+  "attestation-record",
+  "builder-receipt",
+  "runtime-archive",
+  "fixture-base",
+  "release-parent",
+  "node-executable",
+  "systemd-fragment",
+  "rehearsal-lock",
+];
+const PATH_INVOCATIONS = [
+  "host-path-diagnostic",
+  "independent-rehearsal",
+  "ephemeral-rehearsal",
+];
+/** @typedef {{uid: number, mode: number, isDirectory(): boolean, isFile(): boolean, isSymbolicLink(): boolean}} PathStat */
+/** @typedef {{realpath(path: string): Promise<string>, lstat(path: string): Promise<PathStat>}} PathIO */
+/** @type {PathIO} */
+const PATH_IO = { realpath, lstat };
+
+// Report only fixed classifications. In particular, do not attach or stringify
+// the underlying filesystem error (its message can contain private paths).
+export async function trustedPath(
+  path,
+  directory,
+  role,
+  invocation,
+  io = PATH_IO,
+) {
   check(
-    isAbsolute(path) && (await realpath(path)) === path,
-    "A trusted operational path is not canonical.",
+    PATH_ROLES.includes(role) && PATH_INVOCATIONS.includes(invocation),
+    "Invalid trusted path diagnostic context.",
   );
-  for (let p = path; ; p = dirname(p)) {
-    const s = await lstat(p);
-    check(
-      s.uid === 0 &&
-        (s.mode & 0o022) === 0 &&
-        (p !== path || directory ? s.isDirectory() : s.isFile()),
-      "A trusted operational path is not root-owned or safe.",
+  function reject(predicate, depth = 0, stat) {
+    let ownership = "unknown",
+      type = "unknown",
+      mode = "unknown";
+    if (stat) {
+      ownership = stat.uid === 0 ? "root" : "non-root";
+      type = stat.isDirectory()
+        ? "directory"
+        : stat.isFile()
+          ? "regular-file"
+          : stat.isSymbolicLink()
+            ? "symbolic-link"
+            : "other";
+      const groupWritable = (stat.mode & 0o020) !== 0;
+      const otherWritable = (stat.mode & 0o002) !== 0;
+      mode =
+        groupWritable && otherWritable
+          ? "group-and-other-writable"
+          : groupWritable
+            ? "group-writable"
+            : otherWritable
+              ? "other-writable"
+              : "not-group-or-other-writable";
+    }
+    const failure = new RehearsalError(
+      predicate === "absolute-path" ||
+        predicate === "realpath-equals-input" ||
+        predicate === "no-symbolic-link"
+        ? "A trusted operational path is not canonical."
+        : predicate === "realpath-available" || predicate === "lstat-available"
+          ? "A trusted operational path could not be inspected."
+          : "A trusted operational path is not root-owned or safe.",
     );
-    if (p === "/") return;
+    failure.pathDiagnostic = {
+      invocation,
+      role,
+      component: depth === 0 ? "target" : "ancestor",
+      depth,
+      ownership,
+      expectedOwnership: "root",
+      type,
+      expectedType: depth > 0 || directory ? "directory" : "regular-file",
+      mode,
+      expectedMode: "not-group-or-other-writable",
+      predicate,
+      failureCode: `trusted-path-${predicate}-failed`,
+    };
+    throw failure;
   }
+  if (!posix.isAbsolute(path)) reject("absolute-path");
+  // The original realpath equality already excludes noncanonical spelling and
+  // links. Walk root-first with lstat before realpath so diagnostics do not
+  // inspect descendants of a rejected ancestor or follow an unsafe link.
+  if (posix.resolve(path) !== path) reject("realpath-equals-input");
+  const components = [];
+  for (let p = path; ; p = posix.dirname(p)) {
+    components.push(p);
+    if (p === "/") break;
+  }
+  for (let depth = components.length - 1; depth >= 0; depth--) {
+    let stat;
+    try {
+      stat = await io.lstat(components[depth]);
+    } catch {
+      reject("lstat-available", depth);
+    }
+    if (stat.isSymbolicLink()) reject("no-symbolic-link", depth, stat);
+    if (stat.uid !== 0) reject("root-owned", depth, stat);
+    if ((stat.mode & 0o022) !== 0)
+      reject("no-group-or-other-write", depth, stat);
+    const needsDirectory = depth > 0 || directory;
+    if (!(needsDirectory ? stat.isDirectory() : stat.isFile()))
+      reject(needsDirectory ? "directory" : "regular-file", depth, stat);
+  }
+  let canonical;
+  try {
+    canonical = await io.realpath(path);
+  } catch {
+    reject("realpath-available");
+  }
+  if (canonical !== path) reject("realpath-equals-input");
+}
+
+function sanitizedPathFailure(error) {
+  return error instanceof RehearsalError && error.pathDiagnostic
+    ? { pathDiagnostic: error.pathDiagnostic }
+    : {};
 }
 export function assertEphemeralFileCustody(info, limit) {
   check(
@@ -754,14 +863,18 @@ export function ephemeralEvidenceLabels() {
   };
 }
 
-async function boundedFile(path, limit) {
-  await trustedPath(path, false);
-  assertEphemeralFileCustody(await lstat(path), limit);
+async function privateFile(path, limit, role, invocation) {
+  await trustedPath(path, false, role, invocation);
+  const info = await lstat(path);
+  assertEphemeralFileCustody(info, limit);
+  return info;
+}
+async function boundedFile(path, limit, role, invocation) {
+  await privateFile(path, limit, role, invocation);
   return readFile(path);
 }
-async function stageArchive(input, scratch, receipt) {
-  await trustedPath(input, false);
-  assertEphemeralFileCustody(await lstat(input), MAX_COMPRESSED);
+async function stageArchive(input, scratch, receipt, invocation) {
+  await privateFile(input, MAX_COMPRESSED, "runtime-archive", invocation);
   const copy = join(scratch, "trusted.tar.gz");
   const tar = join(scratch, "inspected.tar");
   const runtime = join(scratch, "runtime");
@@ -1070,7 +1183,7 @@ async function proveRuntime(state, selected, account) {
   return { invocation: state.InvocationID, pid, inode: sockets[0].inode };
 }
 
-async function preflight() {
+function assertHostProcess() {
   check(
     process.platform === "linux" &&
       process.arch === "x64" &&
@@ -1079,6 +1192,10 @@ async function preflight() {
       process.execPath === NODE,
     "This rehearsal requires the approved Ubuntu x64 host and pinned absolute Node under explicit operator control.",
   );
+}
+
+async function preflight(invocation) {
+  assertHostProcess();
   check(
     (await readFile("/etc/os-release", "utf8"))
       .split("\n")
@@ -1096,9 +1213,10 @@ async function preflight() {
     (await run("/usr/bin/systemctl", ["--version"])).stdout,
   )?.[1];
   check(version === "255", "Unsupported systemd version.");
-  for (const path of [BASE, RELEASES]) await trustedPath(path, true);
-  await trustedPath(NODE, false);
-  await trustedPath(FRAGMENT, false);
+  await trustedPath(BASE, true, "fixture-base", invocation);
+  await trustedPath(RELEASES, true, "release-parent", invocation);
+  await trustedPath(NODE, false, "node-executable", invocation);
+  await trustedPath(FRAGMENT, false, "systemd-fragment", invocation);
   check(
     (await readFile(FRAGMENT)).equals(await readFile(TEMPLATE)),
     "Installed fixture unit differs from the reviewed template.",
@@ -1171,12 +1289,67 @@ export function parseRehearsalArgs(args) {
   };
 }
 
+const HOST_PATH_DIAGNOSTIC = "--diagnose-host-paths";
+
+export function parseHostPathDiagnosticArgs(args) {
+  check(
+    args.length === 7 &&
+      args[0] === HOST_PATH_DIAGNOSTIC &&
+      args[1] === "--archive" &&
+      args[3] === "--receipt" &&
+      args[5] === "--attestation" &&
+      [args[2], args[4], args[6]].every(
+        (p) => typeof p === "string" && posix.isAbsolute(p) && !CONTROL.test(p),
+      ),
+    "Invalid host path diagnostic arguments.",
+  );
+  return { archive: args[2], receipt: args[4], attestation: args[6] };
+}
+
+async function executeHostPathDiagnostic(args) {
+  const config = parseHostPathDiagnosticArgs(args);
+  const invocation = "host-path-diagnostic";
+  assertHostProcess();
+  // These are pre-existing, operator-owned dummy inputs. No bytes are read and
+  // preflight only inspects the host; this branch never activates the unit.
+  await privateFile(config.attestation, 8192, "attestation-record", invocation);
+  await privateFile(config.receipt, MAX_RECEIPT, "builder-receipt", invocation);
+  await privateFile(
+    config.archive,
+    MAX_COMPRESSED,
+    "runtime-archive",
+    invocation,
+  );
+  await preflight(invocation);
+  console.log(
+    JSON.stringify({
+      schemaVersion: 1,
+      result: "host-path-preflight-pass",
+      serviceActivationAttempted: false,
+    }),
+  );
+}
+
 async function executeRehearsal(args) {
   const config = parseRehearsalArgs(args);
   const ephemeral = config.mode === EPHEMERAL_MODE;
   const runner = ephemeral ? await ephemeralRunnerIdentity() : null;
-  const trusted = await boundedFile(config.acceptance, 8192);
-  const receiptBytes = await boundedFile(config.receipt, MAX_RECEIPT);
+  const invocationKind = ephemeral
+    ? "ephemeral-rehearsal"
+    : "independent-rehearsal";
+  const recordRole = ephemeral ? "attestation-record" : "acceptance-record";
+  const trusted = await boundedFile(
+    config.acceptance,
+    8192,
+    recordRole,
+    invocationKind,
+  );
+  const receiptBytes = await boundedFile(
+    config.receipt,
+    MAX_RECEIPT,
+    "builder-receipt",
+    invocationKind,
+  );
   const verifyTrust = (candidateBytes) =>
     runner
       ? validateEphemeralTrust(trusted, candidateBytes, config.hash, runner)
@@ -1188,11 +1361,17 @@ async function executeRehearsal(args) {
       receipt.provenance.sourceTree === TREE,
     "Package is not from the approved merged baseline.",
   );
+  const archiveInfo = await privateFile(
+    config.archive,
+    MAX_COMPRESSED,
+    "runtime-archive",
+    invocationKind,
+  );
   check(
-    (await lstat(config.archive)).size === approval.archiveSizeBytes,
+    archiveInfo.size === approval.archiveSizeBytes,
     "Archive size differs from trusted acceptance.",
   );
-  const account = await preflight();
+  const account = await preflight(invocationKind);
   // Atomic mkdir is the single operator lock. Refuse a stale lock rather than
   // guessing whether an earlier process and fixed unit are safe to take over.
   try {
@@ -1234,9 +1413,15 @@ async function executeRehearsal(args) {
     },
     cleanup: false,
     cleanupState: "not-yet-confirmed",
+    cleanupResources: {
+      collision: "not-created",
+      selector: "not-created",
+      scratch: "not-created",
+      lock: "removal-unconfirmed",
+    },
   };
   async function locked() {
-    await trustedPath(LOCK, true);
+    await trustedPath(LOCK, true, "rehearsal-lock", invocationKind);
     assertOwned(await lstat(LOCK), lockIdentity);
     if (scratch) assertOwned(await lstat(scratch), scratchIdentity);
   }
@@ -1266,16 +1451,30 @@ async function executeRehearsal(args) {
       );
     await ownSelection();
     if (ephemeral && evidence.controls.healthyStarts) {
-      const currentAttestation = await boundedFile(config.acceptance, 8192);
-      const currentReceipt = await boundedFile(config.receipt, MAX_RECEIPT);
+      const currentAttestation = await boundedFile(
+        config.acceptance,
+        8192,
+        recordRole,
+        invocationKind,
+      );
+      const currentReceipt = await boundedFile(
+        config.receipt,
+        MAX_RECEIPT,
+        "builder-receipt",
+        invocationKind,
+      );
       validateEphemeralTrust(
         currentAttestation,
         currentReceipt,
         config.hash,
         runner,
       );
-      await trustedPath(config.archive, false);
-      assertEphemeralFileCustody(await lstat(config.archive), MAX_COMPRESSED);
+      await privateFile(
+        config.archive,
+        MAX_COMPRESSED,
+        "runtime-archive",
+        invocationKind,
+      );
       check(
         (await sha256File(config.archive)) === receipt.sha256 &&
           JSON.stringify(await verifyRuntimeTree(selected)) ===
@@ -1438,22 +1637,24 @@ async function executeRehearsal(args) {
   function closeCollision() {
     const server = collider;
     collider = undefined;
-    return new Promise((resolve, reject) =>
-      server.close((error) =>
-        error
-          ? reject(
-              new RehearsalError(
-                "Owned collision listener could not be closed.",
-              ),
-            )
-          : resolve(),
-      ),
-    );
+    return new Promise((resolve, reject) => {
+      server.close((error) => {
+        if (error)
+          reject(
+            new RehearsalError("Owned collision listener could not be closed."),
+          );
+        else {
+          evidence.cleanupResources.collision = "removed";
+          resolve();
+        }
+      });
+    });
   }
   try {
     // Recheck under the lock. No changes to an existing selector or unit state.
-    await preflight();
+    await preflight(invocationKind);
     scratch = await mkdtemp(`${RELEASES}/rehearsal-`);
+    evidence.cleanupResources.scratch = "removal-unconfirmed";
     scratchIdentity = await lstat(scratch);
     await locked();
     const rejected = async (operation, reason) => {
@@ -1483,15 +1684,26 @@ async function executeRehearsal(args) {
     for (const dir of ["reject-digest", "reject-tar"])
       await mkdir(join(scratch, dir), { mode: 0o700 });
     await rejected(
-      () => stageArchive(probe, join(scratch, "reject-digest"), receipt),
+      () =>
+        stageArchive(
+          probe,
+          join(scratch, "reject-digest"),
+          receipt,
+          invocationKind,
+        ),
       "Runtime archive digest mismatch.",
     );
     await rejected(
       () =>
-        stageArchive(probe, join(scratch, "reject-tar"), {
-          ...receipt,
-          sha256: bytes(probeBytes),
-        }),
+        stageArchive(
+          probe,
+          join(scratch, "reject-tar"),
+          {
+            ...receipt,
+            sha256: bytes(probeBytes),
+          },
+          invocationKind,
+        ),
       "Incomplete tar inventory.",
     );
     check(
@@ -1501,7 +1713,12 @@ async function executeRehearsal(args) {
       "Rejected artifact reached activation.",
     );
     evidence.controls.invalidArtifactPreflightRejected = true;
-    const release = await stageArchive(config.archive, scratch, receipt);
+    const release = await stageArchive(
+      config.archive,
+      scratch,
+      receipt,
+      invocationKind,
+    );
     evidence.controls.archiveAndInventoryVerified = true;
     await rehearse(
       {
@@ -1516,6 +1733,7 @@ async function executeRehearsal(args) {
           await chmod(scratch, 0o711);
           // symlink creates the selector atomically and refuses an existing entry.
           await symlink(path, ACTIVE);
+          evidence.cleanupResources.selector = "removal-unconfirmed";
           selected = path;
           selector = await lstat(ACTIVE);
           await ownSelection();
@@ -1579,6 +1797,7 @@ async function executeRehearsal(args) {
                 resolve,
               );
             });
+            evidence.cleanupResources.collision = "removal-unconfirmed";
           } catch {
             collider = undefined;
             throw new RehearsalError(
@@ -1608,23 +1827,48 @@ async function executeRehearsal(args) {
       error instanceof RehearsalError
         ? error.message
         : "Unexpected fixture rehearsal failure.";
+    Object.assign(evidence, sanitizedPathFailure(error));
   } finally {
+    let cleanupStep = "close-owned-collision";
     try {
       if (collider) await closeCollision();
+      check(
+        evidence.cleanupResources.collision !== "removal-unconfirmed",
+        "Owned collision listener closure is unconfirmed.",
+      );
+      cleanupStep = "confirm-invocation-stopped";
       check(
         !submitted,
         "An invocation is not confirmed stopped; retain owned resources for operator inspection.",
       );
+      cleanupStep = "verify-owned-lock-and-scratch";
       await locked();
       if (selector) {
+        cleanupStep = "verify-owned-selector";
         await ownSelection();
+        cleanupStep = "remove-owned-selector";
         await unlink(ACTIVE);
+        evidence.cleanupResources.selector = "removed";
       }
-      if (scratch) await rm(scratch, { recursive: true });
+      check(
+        evidence.cleanupResources.selector !== "removal-unconfirmed",
+        "Owned selector identity is unconfirmed.",
+      );
+      if (scratch) {
+        cleanupStep = "remove-owned-scratch";
+        await rm(scratch, { recursive: true });
+        evidence.cleanupResources.scratch = "removed";
+      }
+      cleanupStep = "remove-owned-lock";
       await rmdir(LOCK);
+      evidence.cleanupResources.lock = "removed";
       evidence.cleanup = true;
       evidence.cleanupState = "owned-resources-removed";
-    } catch {
+    } catch (error) {
+      evidence.cleanupDiagnostic = {
+        step: cleanupStep,
+        ...sanitizedPathFailure(error),
+      };
       evidence.cleanup = false;
       evidence.cleanupState = submitted
         ? invocation
@@ -1649,17 +1893,24 @@ if (
   };
   process.once("SIGINT", interrupt);
   process.once("SIGTERM", interrupt);
+  const args = process.argv.slice(2);
+  const diagnose = args[0] === HOST_PATH_DIAGNOSTIC;
   try {
-    await executeRehearsal(process.argv.slice(2));
+    if (diagnose) await executeHostPathDiagnostic(args);
+    else await executeRehearsal(args);
   } catch (error) {
     console.error(
       JSON.stringify({
         schemaVersion: 1,
-        result: "preflight-rejected",
+        result: diagnose
+          ? "host-path-preflight-rejected"
+          : "preflight-rejected",
+        ...(diagnose ? { serviceActivationAttempted: false } : {}),
         failure:
           error instanceof RehearsalError
             ? error.message
             : "Unexpected fixture preflight failure.",
+        ...sanitizedPathFailure(error),
       }),
     );
     process.exitCode = 1;
