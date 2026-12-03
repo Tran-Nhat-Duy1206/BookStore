@@ -73,6 +73,13 @@ const MAX_COMPRESSED = 320 * 1024 * 1024;
 const MAX_TAR = 1024 * 1024 * 1024;
 const HEX40 = /^[a-f0-9]{40}$/;
 const HEX64 = /^[a-f0-9]{64}$/;
+const EPHEMERAL_REPOSITORY = "Tran-Nhat-Duy1206/BookStore";
+const EPHEMERAL_REF = "refs/heads/experiment/fixture-systemd-recovery";
+const EPHEMERAL_MODE = "ephemeral-runner";
+const EPHEMERAL_CUSTODY = "runner-local-temporary";
+const EPHEMERAL_EXPIRY_MS = 30 * 60 * 1000;
+const RUNNER_KEYS = ["repository", "ref", "runId", "attempt", "bootId"];
+const BOOT_ID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u;
 const CONTROL = /[\\\x00-\x1F\x7F:]/u;
 const exec = promisify(execFile);
 
@@ -328,6 +335,124 @@ export function validateTrust(acceptanceBytes, receiptBytes, acceptanceSha256) {
     "Trusted acceptance does not bind package provenance.",
   );
   return receipt;
+}
+
+function isEphemeralRunner(runner) {
+  return (
+    sameKeys(runner, RUNNER_KEYS) &&
+    runner.repository === EPHEMERAL_REPOSITORY &&
+    runner.ref === EPHEMERAL_REF &&
+    typeof runner.runId === "string" &&
+    /^[1-9][0-9]{0,19}$/u.test(runner.runId) &&
+    runner.attempt === "1" &&
+    typeof runner.bootId === "string" &&
+    BOOT_ID.test(runner.bootId) &&
+    runner.bootId !== "00000000-0000-0000-0000-000000000000"
+  );
+}
+
+/** Runner-local attestation, not independent approval or a durable custody receipt. */
+export function validateEphemeralTrust(
+  attestationBytes,
+  receiptBytes,
+  attestationSha256,
+  identity,
+  now = Date.now(),
+) {
+  check(
+    Buffer.isBuffer(attestationBytes) &&
+      attestationBytes.length <= 8192 &&
+      Buffer.isBuffer(receiptBytes) &&
+      receiptBytes.length <= MAX_RECEIPT &&
+      typeof attestationSha256 === "string" &&
+      HEX64.test(attestationSha256) &&
+      bytes(attestationBytes) === attestationSha256,
+    "Ephemeral attestation digest mismatch.",
+  );
+  let attestation, receipt;
+  try {
+    attestation = JSON.parse(attestationBytes.toString("utf8"));
+    receipt = JSON.parse(receiptBytes.toString("utf8"));
+  } catch {
+    throw new RehearsalError(
+      "Invalid ephemeral attestation or package receipt JSON.",
+    );
+  }
+  check(
+    sameKeys(attestation, [
+      "schemaVersion",
+      "mode",
+      "sourceSha",
+      "sourceTree",
+      "archiveSha256",
+      "receiptSha256",
+      "archiveSizeBytes",
+      "relocatedAcceptance",
+      "custody",
+      "runner",
+      "expiresUtc",
+    ]) &&
+      attestation.schemaVersion === 1 &&
+      attestation.mode === EPHEMERAL_MODE &&
+      attestation.custody === EPHEMERAL_CUSTODY &&
+      attestation.relocatedAcceptance === "PASS" &&
+      attestation.sourceSha === SOURCE &&
+      attestation.sourceTree === TREE &&
+      typeof attestation.archiveSha256 === "string" &&
+      HEX64.test(attestation.archiveSha256) &&
+      attestation.receiptSha256 === bytes(receiptBytes) &&
+      Number.isSafeInteger(attestation.archiveSizeBytes) &&
+      attestation.archiveSizeBytes > 0 &&
+      attestation.archiveSizeBytes <= MAX_COMPRESSED,
+    "Ephemeral attestation does not bind the approved package receipt.",
+  );
+  check(
+    isEphemeralRunner(identity) &&
+      isEphemeralRunner(attestation.runner) &&
+      RUNNER_KEYS.every((key) => attestation.runner[key] === identity[key]),
+    "Ephemeral attestation runner identity differs.",
+  );
+  const expiry = Date.parse(attestation.expiresUtc);
+  check(
+    typeof attestation.expiresUtc === "string" &&
+      /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/u.test(
+        attestation.expiresUtc,
+      ) &&
+      Number.isFinite(now) &&
+      expiry > now &&
+      expiry - now <= EPHEMERAL_EXPIRY_MS &&
+      new Date(expiry).toISOString() === attestation.expiresUtc,
+    "Ephemeral attestation expiry is invalid.",
+  );
+  validateReceipt(receipt, SOURCE);
+  check(
+    receipt.provenance.sourceTree === TREE &&
+      receipt.sha256 === attestation.archiveSha256,
+    "Ephemeral attestation does not bind approved package provenance.",
+  );
+  return receipt;
+}
+
+async function ephemeralRunnerIdentity() {
+  check(
+    process.platform === "linux" &&
+      process.arch === "x64" &&
+      process.env.GITHUB_ACTIONS === "true" &&
+      process.env.RUNNER_ENVIRONMENT === "github-hosted",
+    "Ephemeral mode requires the isolated GitHub-hosted Linux runner.",
+  );
+  const identity = {
+    repository: process.env.GITHUB_REPOSITORY,
+    ref: process.env.GITHUB_REF,
+    runId: process.env.GITHUB_RUN_ID,
+    attempt: process.env.GITHUB_RUN_ATTEMPT,
+    bootId: (await readFile("/proc/sys/kernel/random/boot_id", "utf8")).trim(),
+  };
+  check(
+    isEphemeralRunner(identity),
+    "Ephemeral runner identity is not eligible.",
+  );
+  return identity;
 }
 
 const decoder = new TextDecoder("utf-8", { fatal: true });
@@ -603,28 +728,40 @@ async function trustedPath(path, directory) {
     if (p === "/") return;
   }
 }
-async function boundedFile(path, limit) {
-  await trustedPath(path, false);
-  const info = await lstat(path);
+export function assertEphemeralFileCustody(info, limit) {
   check(
-    info.nlink === 1 &&
+    info?.isFile?.() === true &&
+      info.uid === 0 &&
+      info.nlink === 1 &&
+      Number.isInteger(info.mode) &&
+      (info.mode & 0o7077) === 0 &&
+      Number.isSafeInteger(info.size) &&
       info.size > 0 &&
-      info.size <= limit &&
-      (info.mode & 0o077) === 0,
+      info.size <= limit,
     "A private input is not a bounded, single-link file.",
   );
+}
+
+export function ephemeralEvidenceLabels() {
+  return {
+    mode: EPHEMERAL_MODE,
+    custody: EPHEMERAL_CUSTODY,
+    attestation: "runner-local-not-independent",
+    independentAcceptance: false,
+    durableRetention: false,
+    deployment: false,
+    productionReadiness: false,
+  };
+}
+
+async function boundedFile(path, limit) {
+  await trustedPath(path, false);
+  assertEphemeralFileCustody(await lstat(path), limit);
   return readFile(path);
 }
 async function stageArchive(input, scratch, receipt) {
   await trustedPath(input, false);
-  const s = await lstat(input);
-  check(
-    s.nlink === 1 &&
-      s.size > 0 &&
-      s.size <= MAX_COMPRESSED &&
-      (s.mode & 0o077) === 0,
-    "The archive is not a bounded private file.",
-  );
+  assertEphemeralFileCustody(await lstat(input), MAX_COMPRESSED);
   const copy = join(scratch, "trusted.tar.gz");
   const tar = join(scratch, "inspected.tar");
   const runtime = join(scratch, "runtime");
@@ -1001,36 +1138,50 @@ async function preflight() {
   return { version, uid: account[2], gid: account[3] };
 }
 
-function parseArgs(args) {
+export function parseRehearsalArgs(args) {
+  const ephemeral = args[0] === "--mode" && args[1] === EPHEMERAL_MODE;
+  const fields = ephemeral ? args.slice(2) : args;
   const flags = [
     "--archive",
     "--receipt",
-    "--acceptance",
-    "--acceptance-sha256",
+    ephemeral ? "--attestation" : "--acceptance",
+    ephemeral ? "--attestation-sha256" : "--acceptance-sha256",
   ];
   check(
-    args.length === 8 &&
-      flags.every((f, i) => args[2 * i] === f) &&
-      args
-        .slice(1, 6)
-        .filter((_v, i) => i % 2 === 0)
-        .every(isAbsolute) &&
-      HEX64.test(args[7]),
-    "Usage: rehearse-fixture-staging.mjs --archive ABSOLUTE --receipt ABSOLUTE --acceptance ABSOLUTE --acceptance-sha256 SHA256",
+    fields.length === 8 &&
+      flags.every((f, i) => fields[2 * i] === f) &&
+      [fields[1], fields[3], fields[5]].every(
+        (p) =>
+          typeof p === "string" &&
+          isAbsolute(p) &&
+          !CONTROL.test(
+            p.slice(process.platform === "win32" ? 2 : 0).replaceAll("\\", "/"),
+          ),
+      ) &&
+      typeof fields[7] === "string" &&
+      HEX64.test(fields[7]),
+    "Invalid fixture rehearsal arguments; use the documented explicit mode and receipt flags.",
   );
   return {
-    archive: args[1],
-    receipt: args[3],
-    acceptance: args[5],
-    hash: args[7],
+    mode: ephemeral ? EPHEMERAL_MODE : "private-retention",
+    archive: fields[1],
+    receipt: fields[3],
+    acceptance: fields[5],
+    hash: fields[7],
   };
 }
 
 async function executeRehearsal(args) {
-  const config = parseArgs(args);
+  const config = parseRehearsalArgs(args);
+  const ephemeral = config.mode === EPHEMERAL_MODE;
+  const runner = ephemeral ? await ephemeralRunnerIdentity() : null;
   const trusted = await boundedFile(config.acceptance, 8192);
   const receiptBytes = await boundedFile(config.receipt, MAX_RECEIPT);
-  const receipt = validateTrust(trusted, receiptBytes, config.hash);
+  const verifyTrust = (candidateBytes) =>
+    runner
+      ? validateEphemeralTrust(trusted, candidateBytes, config.hash, runner)
+      : validateTrust(trusted, candidateBytes, config.hash);
+  const receipt = verifyTrust(receiptBytes);
   const approval = JSON.parse(trusted.toString("utf8"));
   check(
     receipt.provenance.sourceSha === SOURCE &&
@@ -1074,8 +1225,15 @@ async function executeRehearsal(args) {
       node: process.version,
       systemd: account.version,
     },
-    controls: { preflight: true, relocatedAcceptanceAttested: true },
+    ...(ephemeral ? { trust: ephemeralEvidenceLabels() } : {}),
+    controls: {
+      preflight: true,
+      ...(ephemeral
+        ? { runnerLocalRelocatedAcceptanceAttested: true }
+        : { relocatedAcceptanceAttested: true }),
+    },
     cleanup: false,
+    cleanupState: "not-yet-confirmed",
   };
   async function locked() {
     await trustedPath(LOCK, true);
@@ -1101,7 +1259,38 @@ async function executeRehearsal(args) {
   }
   async function start(occupied = false) {
     check(!interrupted, "Fixture rehearsal interrupted.");
+    if (ephemeral)
+      check(
+        Date.now() < Date.parse(approval.expiresUtc),
+        "Ephemeral attestation expired before activation.",
+      );
     await ownSelection();
+    if (ephemeral && evidence.controls.healthyStarts) {
+      const currentAttestation = await boundedFile(config.acceptance, 8192);
+      const currentReceipt = await boundedFile(config.receipt, MAX_RECEIPT);
+      validateEphemeralTrust(
+        currentAttestation,
+        currentReceipt,
+        config.hash,
+        runner,
+      );
+      await trustedPath(config.archive, false);
+      assertEphemeralFileCustody(await lstat(config.archive), MAX_COMPRESSED);
+      check(
+        (await sha256File(config.archive)) === receipt.sha256 &&
+          JSON.stringify(await verifyRuntimeTree(selected)) ===
+            JSON.stringify(receipt.inventory) &&
+          (await readFile(join(selected, ".next/BUILD_ID"), "utf8")).trim() ===
+            receipt.provenance.buildId,
+        "Fixture recovery package identity changed.",
+      );
+      await ownSelection();
+      check(
+        Date.now() < Date.parse(approval.expiresUtc),
+        "Ephemeral attestation expired before activation.",
+      );
+      if (!occupied) evidence.controls.sameReleaseIdentityReverified = true;
+    }
     const inactive = await show();
     check(
       inactive.ActiveState === "inactive" &&
@@ -1120,11 +1309,16 @@ async function executeRehearsal(args) {
           check(!interrupted, "Fixture rehearsal interrupted.");
           const state = await show();
           if (
+            !invocation &&
             validInvocation(state.InvocationID) &&
             state.InvocationID !== before
           )
             invocation = state.InvocationID;
           if (!invocation) return false;
+          check(
+            state.InvocationID === invocation,
+            "Fixture activation identity changed after submission.",
+          );
           if (occupied && state.ActiveState === "failed") {
             check(
               state.Result === "exit-code" &&
@@ -1278,8 +1472,10 @@ async function executeRehearsal(args) {
     };
     const wrongReceipt = Buffer.concat([receiptBytes, Buffer.from("\n")]);
     await rejected(
-      () => validateTrust(trusted, wrongReceipt, config.hash),
-      "Trusted acceptance does not bind the package receipt.",
+      () => verifyTrust(wrongReceipt),
+      ephemeral
+        ? "Ephemeral attestation does not bind the approved package receipt."
+        : "Trusted acceptance does not bind the package receipt.",
     );
     const probe = join(scratch, "invalid-probe.tar.gz");
     const probeBytes = gzipSync(Buffer.alloc(1536));
@@ -1427,8 +1623,14 @@ async function executeRehearsal(args) {
       if (scratch) await rm(scratch, { recursive: true });
       await rmdir(LOCK);
       evidence.cleanup = true;
+      evidence.cleanupState = "owned-resources-removed";
     } catch {
       evidence.cleanup = false;
+      evidence.cleanupState = submitted
+        ? invocation
+          ? "submitted-invocation-not-confirmed-stopped"
+          : "submission-without-verified-invocation"
+        : "owned-resource-removal-incomplete";
       evidence.result = "incomplete";
       evidence.cleanupFailure =
         "Cleanup incomplete; inspect custody before retrying.";

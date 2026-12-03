@@ -1,10 +1,15 @@
 import { createHash } from "node:crypto";
+import { resolve } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import {
+  assertEphemeralFileCustody,
   assertOwned,
   assertReady,
+  ephemeralEvidenceLabels,
   inspectTar,
+  parseRehearsalArgs,
   rehearse,
+  validateEphemeralTrust,
   validateReceipt,
   validateTrust,
 } from "../../scripts/rehearse-fixture-staging.mjs";
@@ -410,6 +415,272 @@ describe("archive verification before extraction", () => {
     const corrupted = archive(cleanEntries);
     corrupted[0] ^= 1;
     expect(() => inspectTar(corrupted, inventory)).toThrow();
+  });
+});
+
+describe("explicit ephemeral rehearsal mode", () => {
+  const absolute = (name: string) => resolve(name);
+  const archiveArgs = [
+    "--archive",
+    absolute("synthetic-archive.tar.gz"),
+    "--receipt",
+    absolute("synthetic-package.json"),
+  ];
+  const durableArgs = [
+    ...archiveArgs,
+    "--acceptance",
+    absolute("synthetic-independent-acceptance.json"),
+    "--acceptance-sha256",
+    digest,
+  ];
+  const runnerArgs = [
+    ...archiveArgs,
+    "--attestation",
+    absolute("synthetic-attestation.json"),
+    "--attestation-sha256",
+    digest,
+  ];
+  const optIn = ["--mode", "ephemeral-runner"];
+
+  it("retains the existing durable command and accepts an explicitly opted-in runner command", () => {
+    expect(parseRehearsalArgs(durableArgs)).toMatchObject({
+      mode: "private-retention",
+      acceptance: durableArgs[5],
+    });
+    expect(parseRehearsalArgs([...optIn, ...runnerArgs])).toMatchObject({
+      mode: "ephemeral-runner",
+      acceptance: runnerArgs[5],
+    });
+  });
+
+  it.each([
+    ["runner flags without opt-in", runnerArgs],
+    ["durable flags in ephemeral mode", [...optIn, ...durableArgs]],
+    ["runner flags after durable acceptance", [...durableArgs, ...runnerArgs]],
+    ["mode supplied after runner flags", [...runnerArgs, ...optIn]],
+    ["unknown mode", ["--mode", "arbitrary", ...runnerArgs]],
+    [
+      "relative archive",
+      [...optIn, "--archive", "relative.tar.gz", ...runnerArgs.slice(2)],
+    ],
+  ])("rejects %s", (_name, args) => {
+    expect(() => parseRehearsalArgs(args as string[])).toThrow();
+  });
+});
+
+const fixedNow = Date.parse("2026-12-03T01:00:00.000Z");
+const runnerIdentity = {
+  repository: "Tran-Nhat-Duy1206/BookStore",
+  ref: "refs/heads/experiment/fixture-systemd-recovery",
+  runId: "123456789",
+  attempt: "1",
+  bootId: "bcd30c48-3b24-4e1f-871d-b99d91511315",
+};
+const jsonBytes = (value: unknown) => Buffer.from(JSON.stringify(value));
+
+function runnerFixture(packageReceipt = receipt()) {
+  const receiptBytes = jsonBytes(packageReceipt);
+  const record = {
+    schemaVersion: 1,
+    mode: "ephemeral-runner",
+    sourceSha: packageReceipt.provenance.sourceSha,
+    sourceTree: packageReceipt.provenance.sourceTree,
+    archiveSha256: packageReceipt.sha256,
+    receiptSha256: sha256(receiptBytes),
+    archiveSizeBytes: 4096,
+    relocatedAcceptance: "PASS",
+    custody: "runner-local-temporary",
+    runner: { ...runnerIdentity },
+    expiresUtc: "2026-12-03T01:15:00.000Z",
+  };
+  return { record, receiptBytes };
+}
+
+function verifyRunner(
+  record: unknown,
+  receiptBytes: Buffer,
+  identity = runnerIdentity,
+  independentlySuppliedPin?: string,
+) {
+  const encoded = jsonBytes(record);
+  return validateEphemeralTrust(
+    encoded,
+    receiptBytes,
+    independentlySuppliedPin ?? sha256(encoded),
+    identity,
+    fixedNow,
+  );
+}
+
+function expectFixedRejection(action: () => unknown) {
+  let error: unknown;
+  try {
+    action();
+  } catch (caught) {
+    error = caught;
+  }
+  expect(error).toBeInstanceOf(Error);
+  expect(String(error)).not.toContain(syntheticPrivate);
+  expect(String(error)).not.toContain(runnerIdentity.bootId);
+}
+
+describe("runner-local ephemeral attestation (no service or filesystem mutations)", () => {
+  const { record, receiptBytes } = runnerFixture();
+  const pin = sha256(jsonBytes(record));
+
+  it("binds a short-lived runner attestation to the same exact builder receipt bytes", () => {
+    expect(verifyRunner(record, receiptBytes)).toEqual(receipt());
+  });
+
+  it("does not accept runner-local evidence under the unchanged independent-custody validator", () => {
+    expectFixedRejection(() =>
+      validateTrust(jsonBytes(record), receiptBytes, pin),
+    );
+  });
+
+  it("does not fall back to durable acceptance rules when ephemeral validation fails", () => {
+    const builderReceipt = receipt();
+    const independent = {
+      schemaVersion: 1,
+      sourceSha: source,
+      sourceTree: tree,
+      archiveSha256: builderReceipt.sha256,
+      receiptSha256: sha256(receiptBytes),
+      relocatedAcceptance: "PASS",
+      custody: "private",
+      custodyApproval: "approved",
+      custodian: "fixture-lab",
+      archiveSizeBytes: 4096,
+      retentionExpiresUtc: "2099-01-01T00:00:00.000Z",
+    };
+    const encoded = jsonBytes(independent);
+    expect(validateTrust(encoded, receiptBytes, sha256(encoded))).toEqual(
+      builderReceipt,
+    );
+    expectFixedRejection(() => verifyRunner(independent, receiptBytes));
+  });
+
+  it("rejects a modified attestation, even if replacement package metadata agrees, when the original pin is still supplied", () => {
+    const changed = receipt();
+    changed.sha256 = "f".repeat(64);
+    const replacement = runnerFixture(changed);
+    expectFixedRejection(() =>
+      verifyRunner(
+        replacement.record,
+        replacement.receiptBytes,
+        runnerIdentity,
+        pin,
+      ),
+    );
+  });
+
+  it("rejects semantically identical but byte-different builder-receipt contents", () => {
+    expectFixedRejection(() =>
+      verifyRunner(record, Buffer.concat([receiptBytes, Buffer.from("\n")])),
+    );
+  });
+
+  it.each([
+    ["wrong source", { sourceSha: "1".repeat(40) }],
+    ["wrong tree", { sourceTree: "2".repeat(40) }],
+  ])(
+    "rejects %s even when the attacker supplies a matched attestation and receipt",
+    (_label, delta) => {
+      const changed = receipt();
+      Object.assign(changed.provenance, delta);
+      const replacement = runnerFixture(changed);
+      expectFixedRejection(() =>
+        verifyRunner(replacement.record, replacement.receiptBytes),
+      );
+    },
+  );
+
+  it("still enforces inventory validation on digest-bound metadata", () => {
+    const changed = receipt();
+    changed.inventory.entries[0].path = "../synthetic-outside";
+    const replacement = runnerFixture(changed);
+    expectFixedRejection(() =>
+      verifyRunner(replacement.record, replacement.receiptBytes),
+    );
+  });
+
+  it.each([
+    ["implied independent custody", { custody: "private" }],
+    ["added durable-only assertion", { custodyApproval: "approved" }],
+    ["nonpassing relocated checks", { relocatedAcceptance: "FAIL" }],
+    ["archive hash mismatch", { archiveSha256: "f".repeat(64) }],
+    ["oversize archive declaration", { archiveSizeBytes: 321 * 1024 * 1024 }],
+    ["expired evidence", { expiresUtc: "2026-12-03T01:00:00.000Z" }],
+    ["expiry beyond run budget", { expiresUtc: "2026-12-03T01:30:00.001Z" }],
+    ["noncanonical expiry", { expiresUtc: "2026-12-03T01:15:00Z" }],
+    ["untrusted extra evidence", { unsafeField: syntheticPrivate }],
+  ])("rejects %s even if the record pin matches", (_label, change) => {
+    expectFixedRejection(() =>
+      verifyRunner({ ...record, ...change }, receiptBytes),
+    );
+  });
+
+  it.each([
+    { repository: "synthetic/another-repo" },
+    { ref: "refs/heads/main" },
+    { runId: "123456790" },
+    { attempt: "2" },
+    { bootId: "411cc2c3-71dc-404c-aea3-999fab33e39c" },
+    { extra: syntheticPrivate },
+  ])(
+    "rejects a different runtime identity without echoing identity fields",
+    (change) => {
+      expectFixedRejection(() =>
+        verifyRunner(record, receiptBytes, { ...runnerIdentity, ...change }),
+      );
+    },
+  );
+
+  it("rejects matching candidate and reported identities for an unapproved attempt", () => {
+    const identity = { ...runnerIdentity, attempt: "2" };
+    expectFixedRejection(() =>
+      verifyRunner({ ...record, runner: identity }, receiptBytes, identity),
+    );
+  });
+});
+
+describe("ephemeral custody and evidence boundary", () => {
+  const privateStat = {
+    uid: 0,
+    mode: 0o100600,
+    nlink: 1,
+    size: 4096,
+    isFile: () => true,
+  };
+
+  it("accepts only a bounded root-owned private regular input", () => {
+    expect(() => assertEphemeralFileCustody(privateStat, 4096)).not.toThrow();
+  });
+
+  it.each([
+    ["runtime-account ownership", { uid: 1001 }],
+    ["group write access", { mode: 0o100620 }],
+    ["other read access", { mode: 0o100604 }],
+    ["another hard link", { nlink: 2 }],
+    ["non-regular input", { isFile: () => false }],
+    ["empty input", { size: 0 }],
+    ["input above the declared budget", { size: 4097 }],
+  ])("rejects %s", (_name, change) => {
+    expectFixedRejection(() =>
+      assertEphemeralFileCustody({ ...privateStat, ...change }, 4096),
+    );
+  });
+
+  it("labels the result as runner-local and makes no claim to external acceptance, retention, or deployment", () => {
+    expect(ephemeralEvidenceLabels()).toEqual({
+      mode: "ephemeral-runner",
+      custody: "runner-local-temporary",
+      attestation: "runner-local-not-independent",
+      independentAcceptance: false,
+      durableRetention: false,
+      deployment: false,
+      productionReadiness: false,
+    });
   });
 });
 
