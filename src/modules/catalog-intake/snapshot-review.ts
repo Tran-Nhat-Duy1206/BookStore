@@ -7,7 +7,9 @@ import type {
 import {
   MAX_INPUT_BYTES,
   MAX_ROWS,
+  selectCatalogContentPolicy,
   validateCatalogIntake,
+  type CatalogIntakeOptions,
   type IntakeResult,
 } from "./validate";
 
@@ -21,8 +23,8 @@ type ProductApproval = {
   slug: string;
   decision: "approve";
   editionConfirmed: true;
-  descriptionDecision: "approve";
-  coverDecision: "approve";
+  descriptionDecision: "approve" | "omit";
+  coverDecision: "approve" | "omit";
 };
 
 type OfferApproval = {
@@ -38,7 +40,7 @@ type OfferApproval = {
 };
 
 type ApprovalManifest = {
-  schemaVersion: 1;
+  schemaVersion: 1 | 2;
   intakeSha256: string;
   products: ProductApproval[];
   offers: OfferApproval[];
@@ -46,6 +48,7 @@ type ApprovalManifest = {
 
 type InputCode =
   | "invalid_intake"
+  | "unsupported_approval_buffer"
   | "approval_too_large"
   | "invalid_approval_json"
   | "invalid_approval_schema"
@@ -84,7 +87,9 @@ export type CatalogSnapshotReview = {
   projection: CatalogPreviewSnapshot;
   reconciliation: {
     intakeSha256: string | null;
-    products: { editionKey: string; publicId?: string }[];
+    products: ({ editionKey: string; publicId?: string } & Partial<
+      Pick<ProductApproval, "coverDecision" | "descriptionDecision">
+    >)[];
     offers: (Pick<OfferApproval, "offerKey"> &
       Partial<Omit<OfferApproval, "offerKey" | "decision">>)[];
   };
@@ -202,7 +207,10 @@ function fields<const K extends string>(
   );
 }
 
-function productApproval(value: unknown): value is ProductApproval {
+function productApproval(
+  value: unknown,
+  schemaVersion: 1 | 2,
+): value is ProductApproval {
   return (
     fields(value, [
       "editionKey",
@@ -218,8 +226,10 @@ function productApproval(value: unknown): value is ProductApproval {
     slug(value.slug) &&
     value.decision === "approve" &&
     value.editionConfirmed === true &&
-    value.descriptionDecision === "approve" &&
-    value.coverDecision === "approve"
+    (value.descriptionDecision === "approve" ||
+      (schemaVersion === 2 && value.descriptionDecision === "omit")) &&
+    (value.coverDecision === "approve" ||
+      (schemaVersion === 2 && value.coverDecision === "omit"))
   );
 }
 
@@ -248,7 +258,10 @@ function offerApproval(value: unknown): value is OfferApproval {
   );
 }
 
-function loadApprovals(bytes: Uint8Array): ApprovalManifest | InputCode {
+function loadApprovals(
+  bytes: Uint8Array,
+  schemaVersion: 1 | 2,
+): ApprovalManifest | InputCode {
   if (bytes.byteLength > MAX_APPROVAL_BYTES) return "approval_too_large";
   let parsed: unknown;
   try {
@@ -260,19 +273,21 @@ function loadApprovals(bytes: Uint8Array): ApprovalManifest | InputCode {
   }
   if (
     !fields(parsed, ["schemaVersion", "intakeSha256", "products", "offers"]) ||
-    parsed.schemaVersion !== 1 ||
+    parsed.schemaVersion !== schemaVersion ||
     typeof parsed.intakeSha256 !== "string" ||
     !/^[0-9a-f]{64}$/u.test(parsed.intakeSha256) ||
     !Array.isArray(parsed.products) ||
     parsed.products.length > MAX_ROWS ||
     !Array.isArray(parsed.offers) ||
     parsed.offers.length > MAX_ROWS ||
-    !parsed.products.every(productApproval) ||
+    !parsed.products.every((product) =>
+      productApproval(product, schemaVersion),
+    ) ||
     !parsed.offers.every(offerApproval)
   )
     return "invalid_approval_schema";
   return {
-    schemaVersion: 1,
+    schemaVersion,
     intakeSha256: parsed.intakeSha256,
     products: parsed.products,
     offers: parsed.offers,
@@ -319,9 +334,15 @@ function summarize(
 export function reviewCatalogSnapshot(
   input: Uint8Array,
   approvals: Uint8Array,
+  options?: CatalogIntakeOptions,
 ): CatalogSnapshotReview {
-  const intake = validateCatalogIntake(input);
+  const policy = selectCatalogContentPolicy(options);
+  const intake = validateCatalogIntake(
+    input,
+    policy === "metadata-only-v2" ? { contentPolicy: policy } : options,
+  );
   const intakeSha256 =
+    (policy !== "metadata-only-v2" || input.buffer instanceof ArrayBuffer) &&
     input.byteLength <= MAX_INPUT_BYTES
       ? createHash("sha256").update(input).digest("hex")
       : null;
@@ -344,8 +365,16 @@ export function reviewCatalogSnapshot(
     result.findings.push({ code, scope: "input" });
     return result;
   }
-  if (!intake.parsed) return reject("invalid_intake");
-  const manifest = loadApprovals(approvals);
+  if (policy === null || !intake.parsed) return reject("invalid_intake");
+  if (
+    policy === "metadata-only-v2" &&
+    !(approvals.buffer instanceof ArrayBuffer)
+  )
+    return reject("unsupported_approval_buffer");
+  const manifest = loadApprovals(
+    approvals,
+    policy === "metadata-only-v2" ? 2 : 1,
+  );
   if (typeof manifest === "string") return reject(manifest);
   if (manifest.intakeSha256 !== intakeSha256)
     return reject("intake_digest_mismatch");
@@ -378,6 +407,12 @@ export function reviewCatalogSnapshot(
       return {
         editionKey,
         ...(approval ? { publicId: approval.publicId } : {}),
+        ...(approval && manifest.schemaVersion === 2
+          ? {
+              coverDecision: approval.coverDecision,
+              descriptionDecision: approval.descriptionDecision,
+            }
+          : {}),
       };
     },
   );
@@ -455,18 +490,26 @@ export function reviewCatalogSnapshot(
       !sourceOffers.length
     )
       block("intake_findings");
-    if (
-      cover_ref !== COVER_ASSET ||
-      cover_rights !== "owner_confirmed" ||
-      typeof cover_alt !== "string" ||
-      !cover_alt ||
-      description_rights !== "owner_confirmed" ||
-      typeof description !== "string" ||
-      !description ||
-      typeof description_source !== "string" ||
-      !description_source
-    )
-      block("unapproved_content");
+    const omitCover = approval?.coverDecision === "omit";
+    const omitDescription = approval?.descriptionDecision === "omit";
+    const coverMatches = omitCover
+      ? cover_rights === "omit_requested" &&
+        cover_ref === null &&
+        cover_alt === null
+      : cover_ref === COVER_ASSET &&
+        cover_rights === "owner_confirmed" &&
+        typeof cover_alt === "string" &&
+        !!cover_alt;
+    const descriptionMatches = omitDescription
+      ? description_rights === "omit_requested" &&
+        description === null &&
+        description_source === null
+      : description_rights === "owner_confirmed" &&
+        typeof description === "string" &&
+        !!description &&
+        typeof description_source === "string" &&
+        !!description_source;
+    if (!coverMatches || !descriptionMatches) block("unapproved_content");
     // No cover price is emitted without explicit verification separate from the
     // supplied intake. A known/missing or numeric disagreement still blocks review.
     if (
@@ -532,13 +575,18 @@ export function reviewCatalogSnapshot(
         });
     }
     if (!blocked && !offers.length) productFinding("no_reviewed_offers");
+    const cover: CatalogPreviewProduct["cover"] | undefined = omitCover
+      ? { kind: "placeholder" }
+      : typeof cover_alt === "string"
+        ? { kind: "approved", asset: COVER_ASSET, alt: cover_alt }
+        : undefined;
     if (
       blocked ||
       !approval ||
       !work ||
       !offers.length ||
-      typeof description !== "string" ||
-      typeof cover_alt !== "string"
+      (!omitDescription && typeof description !== "string") ||
+      !cover
     )
       continue;
     const { title_vi, authors, category_key, original_title } = work.fields;
@@ -585,8 +633,10 @@ export function reviewCatalogSnapshot(
         ? { publicationYear: publication_year }
         : {}),
       ...(typeof isbn === "string" ? { isbn } : {}),
-      description,
-      cover: { kind: "approved", asset: COVER_ASSET, alt: cover_alt },
+      ...(!omitDescription && typeof description === "string"
+        ? { description }
+        : {}),
+      cover,
       offers,
       ...summarize(offers, offers.length === sourceOffers.length),
     });

@@ -112,6 +112,207 @@ function review(input = csv({}), overrides: Record<string, unknown> = {}) {
   return reviewCatalogSnapshot(input, approvals(input, overrides));
 }
 
+describe("digest-bound v2 metadata-only review", () => {
+  const options = { contentPolicy: "metadata-only-v2" } as const;
+  const omitCover = {
+    cover_rights: "omit_requested",
+    cover_ref: "",
+    cover_alt: "",
+  };
+  const omitDescription = {
+    description_rights: "omit_requested",
+    description: "",
+    description_source: "",
+  };
+
+  it.each([
+    { cover: true, description: true },
+    { cover: true, description: false },
+    { cover: false, description: true },
+  ])(
+    "applies independent approved omissions: cover=$cover description=$description",
+    ({ cover, description }) => {
+      const input = csv({
+        ...(cover ? omitCover : {}),
+        ...(description ? omitDescription : {}),
+      });
+      const coverDecision = cover ? "omit" : "approve";
+      const descriptionDecision = description ? "omit" : "approve";
+      const evidence = approvals(input, {
+        schemaVersion: 2,
+        products: [product({ coverDecision, descriptionDecision })],
+      });
+      const result = reviewCatalogSnapshot(input, evidence, options);
+      expect(result.status).toBe("reviewed");
+      expect(result.findings).toEqual([]);
+      expect(result.intake.findings).toEqual([]);
+      expect(result.projection.products).toHaveLength(1);
+      const projected = result.projection.products[0];
+      expect(projected.cover).toEqual(
+        cover
+          ? { kind: "placeholder" }
+          : {
+              kind: "approved",
+              asset: "synthetic-book-cover",
+              alt: draft.cover_alt,
+            },
+      );
+      expect(Object.hasOwn(projected, "description")).toBe(!description);
+      expect(projected.description).toBe(
+        description ? undefined : draft.description,
+      );
+      expect(projected.offers).toHaveLength(1);
+      expect(JSON.stringify(result.projection)).not.toContain("omit_requested");
+      expect(JSON.stringify(result.projection)).not.toContain(
+        "private-description-source-marker",
+      );
+      expect(result.reconciliation.products).toEqual([
+        expect.objectContaining({ coverDecision, descriptionDecision }),
+      ]);
+    },
+  );
+
+  it("neither opts in using the manifest alone nor falls back to v1", () => {
+    const input = csv({ ...omitCover, ...omitDescription });
+    const v2 = approvals(input, {
+      schemaVersion: 2,
+      products: [
+        product({ coverDecision: "omit", descriptionDecision: "omit" }),
+      ],
+    });
+    for (const result of [
+      reviewCatalogSnapshot(input, v2),
+      reviewCatalogSnapshot(input, approvals(input), options),
+    ]) {
+      expect(result.status).toBe("invalid_input");
+      expect(result.findings).toContainEqual({
+        scope: "input",
+        code: "invalid_approval_schema",
+      });
+      expect(result.projection.products).toEqual([]);
+    }
+  });
+
+  it.each([
+    { row: omitCover, decision: {} },
+    { row: omitDescription, decision: {} },
+    { row: {}, decision: { coverDecision: "omit" } },
+    { row: {}, decision: { descriptionDecision: "omit" } },
+    {
+      row: { ...omitCover, cover_rights: "unknown" },
+      decision: { coverDecision: "omit" },
+    },
+    {
+      row: { ...omitDescription, description_rights: "unknown" },
+      decision: { descriptionDecision: "omit" },
+    },
+  ])("blocks disconnected request and approval %#", ({ row, decision }) => {
+    const input = csv(row);
+    const evidence = approvals(input, {
+      schemaVersion: 2,
+      products: [product(decision)],
+    });
+    const result = reviewCatalogSnapshot(input, evidence, options);
+    expect(result.findings).toContainEqual(
+      expect.objectContaining({ code: "unapproved_content", scope: "product" }),
+    );
+    expect(result.projection.products).toEqual([]);
+  });
+
+  it("does not bind a v2 decision to concurrently mutable shared bytes", () => {
+    const share = (bytes: Uint8Array) => {
+      const view = new Uint8Array(new SharedArrayBuffer(bytes.byteLength));
+      view.set(bytes);
+      return view;
+    };
+    const input = csv({ ...omitCover, ...omitDescription });
+    const evidence = approvals(input, {
+      schemaVersion: 2,
+      products: [
+        product({ coverDecision: "omit", descriptionDecision: "omit" }),
+      ],
+    });
+    const sharedInput = reviewCatalogSnapshot(share(input), evidence, options);
+    expect(sharedInput.reconciliation.intakeSha256).toBeNull();
+    expect(sharedInput.intake.findings).toContainEqual(
+      expect.objectContaining({ code: "unsupported_input_buffer" }),
+    );
+    expect(sharedInput.projection.products).toEqual([]);
+    const sharedApproval = reviewCatalogSnapshot(
+      input,
+      share(evidence),
+      options,
+    );
+    expect(sharedApproval.findings).toContainEqual({
+      scope: "input",
+      code: "unsupported_approval_buffer",
+    });
+    expect(sharedApproval.projection.products).toEqual([]);
+  });
+
+  it("rejects an accessor-based policy option without invoking it", () => {
+    let reads = 0;
+    const deceptive = {
+      get contentPolicy() {
+        reads++;
+        return options.contentPolicy;
+      },
+    };
+    const input = csv({});
+    const result = reviewCatalogSnapshot(
+      input,
+      approvals(input, { schemaVersion: 2 }),
+      deceptive,
+    );
+    expect(result.projection.products).toEqual([]);
+    expect(result.status).toBe("invalid_input");
+    expect(reads).toBe(0);
+  });
+
+  it("binds omissions and all other fields to the exact CSV digest", () => {
+    const input = csv({ ...omitCover, ...omitDescription });
+    const evidence = approvals(input, {
+      schemaVersion: 2,
+      products: [
+        product({ coverDecision: "omit", descriptionDecision: "omit" }),
+      ],
+    });
+    const changed = csv({
+      ...omitCover,
+      ...omitDescription,
+      available_qty: "2",
+    });
+    const result = reviewCatalogSnapshot(changed, evidence, options);
+    expect(result.findings).toContainEqual({
+      scope: "input",
+      code: "intake_digest_mismatch",
+    });
+    expect(result.projection.products).toEqual([]);
+  });
+
+  it.each([
+    { ...omitCover, cover_alt: "Contradictory cover text", ...omitDescription },
+    {
+      ...omitCover,
+      ...omitDescription,
+      description_source: "Contradictory source",
+    },
+    { ...omitCover, ...omitDescription, condition: "unknown" },
+    { ...omitCover, ...omitDescription, title_vi: "Bộ 2 Sách Mẫu" },
+  ])("does not bypass contradictory or unrelated gates %#", (row) => {
+    const input = csv(row);
+    const evidence = approvals(input, {
+      schemaVersion: 2,
+      products: [
+        product({ coverDecision: "omit", descriptionDecision: "omit" }),
+      ],
+    });
+    const result = reviewCatalogSnapshot(input, evidence, options);
+    expect(result.findings.length).toBeGreaterThan(0);
+    expect(result.projection.products).toEqual([]);
+  });
+});
+
 function setup(input = csv({}), evidence = approvals(input)) {
   const directory = mkdtempSync(join(tempParent, "bookstore-catalog-review-"));
   const { dev, ino } = lstatSync(directory);

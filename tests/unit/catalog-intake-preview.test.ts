@@ -139,6 +139,104 @@ function validate(...overrides: Record<string, string>[]) {
   return validateCatalogIntake(csv(...overrides));
 }
 
+describe("explicit metadata-only intake policy", () => {
+  const options = { contentPolicy: "metadata-only-v2" } as const;
+  const coverOmission = {
+    cover_rights: "omit_requested",
+    cover_ref: "",
+    cover_alt: "",
+  };
+  const descriptionOmission = {
+    description_rights: "omit_requested",
+    description: "",
+    description_source: "",
+  };
+
+  it.each([
+    coverOmission,
+    descriptionOmission,
+    { ...coverOmission, ...descriptionOmission },
+  ])(
+    "recognizes explicit blank omission only when the v2 policy is selected ($cover_rights $description_rights)",
+    (changes) => {
+      const input = csv(changes);
+      expect(validateCatalogIntake(input).findings).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            code: "invalid_choice",
+            severity: "error",
+          }),
+          expect.objectContaining({ code: "rights_review", severity: "hold" }),
+        ]),
+      );
+      const result = validateCatalogIntake(input, options);
+      expect(result.findings).toEqual([]);
+      expect(result.summary.draftComplete).toBe(1);
+    },
+  );
+
+  it.each([
+    [
+      "cover_rights",
+      { ...coverOmission, cover_ref: "https://example.invalid/unused" },
+    ],
+    ["cover_rights", { ...coverOmission, cover_alt: "Unapproved caption" }],
+    [
+      "description_rights",
+      { ...descriptionOmission, description: "Unapproved prose" },
+    ],
+    [
+      "description_rights",
+      { ...descriptionOmission, description_source: "Unapproved source" },
+    ],
+  ] as const)("rejects contradictory content for %s", (field, changes) => {
+    expect(
+      validateCatalogIntake(csv(changes), options).findings,
+    ).toContainEqual(
+      expect.objectContaining({
+        field,
+        severity: "error",
+        code: "omission_conflict",
+      }),
+    );
+  });
+
+  it("keeps unknown rights and unrelated holds unresolved in v2", () => {
+    const result = validateCatalogIntake(
+      csv({
+        ...coverOmission,
+        ...descriptionOmission,
+        description_rights: "unknown",
+        condition: "unknown",
+      }),
+      options,
+    );
+    expect(result.findings).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          field: "description_rights",
+          code: "rights_review",
+        }),
+        expect.objectContaining({
+          field: "condition",
+          code: "condition_review",
+        }),
+      ]),
+    );
+    expect(result.summary.draftComplete).toBe(0);
+  });
+
+  it("fails closed for an unrecognized policy", () => {
+    const result = validateCatalogIntake(csv({}), {
+      contentPolicy: "unknown",
+    } as unknown as typeof options);
+    expect(result.parsed).toBe(false);
+    expect(result.findings).toContainEqual(
+      expect.objectContaining({ code: "invalid_content_policy" }),
+    );
+  });
+});
+
 function fields(result: ReturnType<typeof validateCatalogIntake>) {
   return result.findings.map(({ row, field, severity }) => ({
     row,
