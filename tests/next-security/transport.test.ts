@@ -914,14 +914,76 @@ describe("isolated production-built Next actual HTTPS authority (Node replay, no
     "role removal is live authorization denial not cached layout access",
     async () => {
       const entry = await login();
-      await fx.migration.query(
-        "DELETE FROM staff.role_grants WHERE user_id=$1 AND role_name='Analyst'",
-        [entry.principal.userId],
-      );
-      expect(
-        denied(await entry.client.page()) &&
-          (await entry.client.post("session")).status === 401,
-      ).toBe(true);
+      const jarBeforePage = entry.client.jar.header;
+      let stage: "role-removal" | "protected-page" | "session-probe" =
+        "role-removal";
+      let removalReturned = false;
+      let removedExactlyOne: boolean | "not-observed" = "not-observed";
+      let page: NextWireResponse | undefined;
+      let pageDenied = false;
+      let probeStatus: number | "not-run" | "request-failed" = "not-run";
+      let jarChanged: boolean | "not-observed" = "not-observed";
+
+      function diagnostic(failedAt: typeof stage | "assertion") {
+        const pageAdmitted = page ? admitted(page) : false;
+        const otherDenial =
+          page?.body.includes('data-security-state="denied"') ?? false;
+        const unavailable =
+          page?.body.includes('data-security-state="unavailable"') ?? false;
+        const classification = !page
+          ? "not-observed"
+          : (pageAdmitted && (pageDenied || otherDenial || unavailable)) ||
+              (unavailable && (pageDenied || otherDenial))
+            ? "conflicting-markers"
+            : pageDenied
+              ? "expected-denial"
+              : pageAdmitted
+                ? "admission-marker"
+                : otherDenial
+                  ? "other-denial"
+                  : unavailable
+                    ? "unavailable"
+                    : "unclassified";
+        return `Role-removal diagnostic: ${JSON.stringify({
+          failedAt,
+          removalReturned,
+          removedExactlyOne,
+          pageStatus: page?.status ?? "not-observed",
+          pageDenied,
+          pageAdmitted,
+          otherDenial,
+          unavailable,
+          classification,
+          probeStatus,
+          jarChanged,
+        })}`;
+      }
+
+      try {
+        const removal = await fx.migration.query(
+          "DELETE FROM staff.role_grants WHERE user_id=$1 AND role_name='Analyst'",
+          [entry.principal.userId],
+        );
+        removalReturned = true;
+        removedExactlyOne = removal.rowCount === 1;
+        stage = "protected-page";
+        page = await entry.client.page();
+        pageDenied = denied(page);
+        // Keep the original short circuit and default client cookie absorption.
+        if (pageDenied) {
+          stage = "session-probe";
+          jarChanged = entry.client.jar.header !== jarBeforePage;
+          probeStatus = (await entry.client.post("session")).status;
+        }
+      } catch {
+        if (stage === "session-probe") probeStatus = "request-failed";
+        // secretSafe preserves assertions, not arbitrary operation errors.
+        expect(false, diagnostic(stage)).toBe(true);
+        return;
+      }
+
+      const passed = pageDenied && probeStatus === 401;
+      expect(passed, passed ? undefined : diagnostic("assertion")).toBe(true);
     },
   );
   scenario(
