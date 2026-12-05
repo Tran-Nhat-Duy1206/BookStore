@@ -6,6 +6,9 @@ allowBuilds:
 # GHSA-g3hv-75wg-m249: temporary, exact-parent compatibility exception.
 # NOT a global minimatch upgrade; see docs/dependency-audit-remediation.md.
 overrides:
-  "@typescript-eslint/typescript-estree@8.72.1>minimatch": "11.0.8"
+  # GHSA-w3gc-668g-rf8f: pin the two affected 7.x consumer edges.
+  "eslint@9.39.5>cross-spawn": "7.1.1"
+  "foreground-child@3.3.1>cross-spawn": "7.1.1"
+  "@typescript-eslint/typescript-estree@8.72.1>minimatch": "11.0.10"
   # GHSA-7589-6fvf-x4pw: Prisma config pins 3.20.0; remove when its pin is patched.
   "@prisma/config@7.10.1>effect": "3.22.1"

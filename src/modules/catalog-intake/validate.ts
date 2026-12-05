@@ -38,7 +38,31 @@ type Column = (typeof CSV_HEADERS)[number] | typeof OPTIONAL_HEADER;
 type FindingField = Column | "source" | "header" | "row";
 type Severity = "error" | "hold";
 
+export type CatalogIntakeOptions = Readonly<{
+  contentPolicy: "metadata-only-v2";
+}>;
+
+type ContentPolicy = "strict-v1" | "metadata-only-v2";
+
+export function selectCatalogContentPolicy(
+  options: unknown,
+): ContentPolicy | null {
+  if (options === undefined) return "strict-v1";
+  if (
+    typeof options !== "object" ||
+    options === null ||
+    Array.isArray(options) ||
+    Reflect.ownKeys(options).length !== 1 ||
+    Object.getOwnPropertyDescriptor(options, "contentPolicy")?.value !==
+      "metadata-only-v2"
+  )
+    return null;
+  return "metadata-only-v2";
+}
+
 const messages = {
+  invalid_content_policy: "Select a recognized catalog intake content policy.",
+  unsupported_input_buffer: "The v2 policy requires a non-shared input buffer.",
   input_too_large: "CSV exceeds the byte limit.",
   invalid_utf8: "CSV must be valid UTF-8.",
   invalid_csv: "Invalid CSV quoting, line ending, or control character.",
@@ -63,6 +87,8 @@ const messages = {
     "Add a condition note for a used copy or stock group.",
   rights_review:
     "Review the rights and supply the supporting content or reference.",
+  omission_conflict:
+    "An omission request must not include content or supporting references.",
   publication_forbidden:
     "Only draft records are allowed; this tool cannot publish.",
   duplicate_offer_key: "The same offer key appears in more than one row.",
@@ -293,7 +319,7 @@ function validIsbn(value: string): boolean {
   );
 }
 
-function validateRow(row: Row, out: IntakeFinding[]) {
+function validateRow(row: Row, out: IntakeFinding[], policy: ContentPolicy) {
   const { text, values, number } = row;
   function add(field: Column, code: FindingCode, severity: Severity = "error") {
     out.push(finding(number, field, code, severity));
@@ -305,7 +331,15 @@ function validateRow(row: Row, out: IntakeFinding[]) {
     keyof typeof choices,
     readonly string[],
   ][]) {
-    if (text[field] && !allowed.includes(text[field]))
+    if (
+      text[field] &&
+      !allowed.includes(text[field]) &&
+      !(
+        policy === "metadata-only-v2" &&
+        (field === "description_rights" || field === "cover_rights") &&
+        text[field] === "omit_requested"
+      )
+    )
       add(field, "invalid_choice");
   }
   function integer(field: Column, min: number, max = Number.MAX_SAFE_INTEGER) {
@@ -358,18 +392,27 @@ function validateRow(row: Row, out: IntakeFinding[]) {
     if (text[k] === "unknown") add(k, "condition_review", "hold");
   if (text.condition === "used" && !text.condition_notes)
     add("condition_notes", "condition_notes_review", "hold");
-  if (
-    text.description_rights !== "owner_confirmed" ||
-    !text.description ||
-    !text.description_source
-  )
-    add("description_rights", "rights_review", "hold");
-  if (
-    text.cover_rights !== "owner_confirmed" ||
-    !text.cover_ref ||
-    !text.cover_alt
-  )
-    add("cover_rights", "rights_review", "hold");
+  function validateContent(
+    field: "description_rights" | "cover_rights",
+    content: string,
+    supportingField: string,
+  ) {
+    if (policy === "metadata-only-v2" && text[field] === "omit_requested") {
+      if (content || supportingField) add(field, "omission_conflict");
+    } else if (
+      text[field] !== "owner_confirmed" ||
+      !content ||
+      !supportingField
+    ) {
+      add(field, "rights_review", "hold");
+    }
+  }
+  validateContent(
+    "description_rights",
+    text.description,
+    text.description_source,
+  );
+  validateContent("cover_rights", text.cover_ref, text.cover_alt);
 }
 
 function append<K, T>(map: Map<K, T[]>, key: K, value: T) {
@@ -442,7 +485,15 @@ function editionSignature(row: Row): string | undefined {
   );
 }
 
-export function validateCatalogIntake(bytes: Uint8Array): IntakeResult {
+export function validateCatalogIntake(
+  bytes: Uint8Array,
+  options?: CatalogIntakeOptions,
+): IntakeResult {
+  const policy = selectCatalogContentPolicy(options);
+  if (policy === null)
+    return fatal(finding(0, "source", "invalid_content_policy"));
+  if (policy === "metadata-only-v2" && !(bytes.buffer instanceof ArrayBuffer))
+    return fatal(finding(0, "source", "unsupported_input_buffer"));
   if (bytes.byteLength > MAX_INPUT_BYTES)
     return fatal(finding(0, "source", "input_too_large"));
   let text: string;
@@ -484,7 +535,7 @@ export function validateCatalogIntake(bytes: Uint8Array): IntakeResult {
       columns.map((field) => [field, text[field] || null]),
     ) as Record<Column, DraftValue>;
     const row = { number, text, values };
-    validateRow(row, findings);
+    validateRow(row, findings, policy);
     if (keyPattern.test(text.work_key)) append(works, text.work_key, row);
     if (keyPattern.test(text.offer_key)) append(offers, text.offer_key, row);
     if (!keyPattern.test(text.edition_key)) continue;

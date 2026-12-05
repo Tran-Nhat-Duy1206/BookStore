@@ -70,7 +70,7 @@ Save the example below as `synthetic-approvals.json`, replacing `CSV_SHA256_FROM
 
 - Product decisions target a confirmed edition. Choose stable lowercase public IDs and slugs explicitly; do not derive permanent identities from row numbers, titles, or ISBNs. There is no automatic merge. Missing decisions block records. Repeated or unknown approval identities, malformed approval evidence, and digest mismatch reject the projection.
 - Each offer needs a separate decision for a verified `single_book` sale unit and a UTC review time. Confirm price in whole VND, quantity, and availability against the intake. Positive count means `in_stock`; confirmed zero means `sold_out`. Mark a known stale review `stale` or remove the offer decision, rather than continuing to use an old count. No time-based assertion of freshness or default expiration policy is imposed: the result represents only the review time. Ambiguous bundles and prices per set do not belong in this contract.
-- Product approval is not cover or description approval. Both intake rights declarations and separate decisions are required. Missing or withheld content does not clear rights. Neutral placeholders or missing descriptions for a real future catalog require a separately reviewed policy; this tool does not override intake holds.
+- Product approval is not cover or description approval. In the default strict policy, both intake rights declarations and separate decisions are required. Missing or withheld content does not clear rights. See the separate module-only policy below for explicit omission.
 - The exact CSV digest conservatively invalidates the whole approval file after **any** byte change, including price, quantity, edition, condition, seal, availability, or content changes. After a known sale or discrepancy, stop relying on the prior review. Update a working copy and re-review decisions; do not merely replace the digest. The approval file itself is not an operational signature or publication authorization.
 
 ## 3. Review the proposed fields privately
@@ -88,6 +88,81 @@ pnpm exec tsx scripts/review-catalog-snapshot.ts --input $intake --approvals $ap
 | `2`  | Invocation or local I/O error, including an existing output path. If a write failed partway through, do not use any partial file.      |
 
 Omit `--output` for counts only. The CLI reads only the explicitly supplied UTF‑8 CSV and JSON (each at most 1 MiB), never fetches artwork, and creates only a requested new `.json` file. Use ordinary local storage you control, not network mounts, shared directories, symlinks, or a public/repository path. The report separates proposed public fields from private validation and reconciliation facts, including reviewed quantity and timestamps. Do not serve the report or copy it into the storefront. The unchanged `/catalog-preview` routes still use only hardcoded synthetic records, require `CATALOG_SYNTHETIC_PREVIEW=1` in development, and return 404 in production.
+
+## Module-only metadata policy
+
+Call `validateCatalogIntake(input, { contentPolicy: 'metadata-only-v2' })` or `reviewCatalogSnapshot(intake, approvals, { contentPolicy: 'metadata-only-v2' })` explicitly. These are module APIs, not CLI options. Review under this mode requires an approval manifest with `schemaVersion: 2` and the SHA-256 of the exact intake bytes. The existing version 1 manifest and both existing CLI commands retain the strict policy. Neither mode falls back to the other.
+
+| Channel     | CSV request                                                                           | Separate decision in the approved product entry | Result                                  |
+| ----------- | ------------------------------------------------------------------------------------- | ----------------------------------------------- | --------------------------------------- |
+| Cover       | `cover_rights=omit_requested` with blank `cover_ref` and `cover_alt`                  | `coverDecision: 'omit'`                         | Neutral placeholder, no asset reference |
+| Description | `description_rights=omit_requested` with blank `description` and `description_source` | `descriptionDecision: 'omit'`                   | No description field                    |
+
+The other channel may still use its own `approve` decision and existing content checks. Requests must agree with the exact reviewed source; blanks or unresolved rights alone never authorize omission. A placeholder or omitted description is a presentation decision, not a license. All bibliographic, sale-unit, price, condition, seal, and stock checks still apply. The review result remains private.
+
+## Separate offline publication candidate validation
+
+`validatePublicationSnapshot(candidateBytes, approvalBytes, evaluatedAt)` is a pure validation module, not a CLI option, export, loader, or publication command. Pass two bounded UTF-8 JSON documents (at most 1 MiB each). The candidate is **not** the private review result above. The approval is a separate record with decision `approve_publication_candidate`, the same `snapshotId`, and the lowercase hex SHA-256 of the **exact candidate bytes** as supplied. No canonical JSON reserialization is used for the digest: even whitespace, field order, or a BOM change requires a new decision. A digest checks consistency, not owner identity or trusted deployment authority.
+
+A synthetic metadata-only candidate can be shaped like this:
+
+```json
+{
+  "schemaVersion": 1,
+  "snapshotId": "synthetic-snapshot-1",
+  "products": [
+    {
+      "id": "product-sample",
+      "editionId": "edition-sample",
+      "slug": "ban-mau",
+      "title": "Ấn bản mẫu",
+      "authors": ["Tác giả Mẫu"],
+      "category": { "id": "van-hoc", "label": "Văn học" },
+      "language": "Tiếng Việt",
+      "cover": { "kind": "placeholder" },
+      "offers": [
+        {
+          "id": "offer-sample",
+          "productId": "product-sample",
+          "editionId": "edition-sample",
+          "unit": "single_book",
+          "priceVnd": 110000,
+          "condition": "new",
+          "sealStatus": "sealed",
+          "availability": "in_stock"
+        }
+      ]
+    }
+  ]
+}
+```
+
+Its separately supplied approval has this shape (replace the sample digest with the exact candidate byte digest):
+
+```json
+{
+  "schemaVersion": 1,
+  "decision": "approve_publication_candidate",
+  "snapshotId": "synthetic-snapshot-1",
+  "snapshotSha256": "CANDIDATE_SHA256",
+  "approvedAt": "2026-12-04T03:30:00.000Z",
+  "validUntil": "2026-12-04T04:30:00.000Z",
+  "stock": [
+    {
+      "offerId": "offer-sample",
+      "quantity": 2,
+      "reviewedAt": "2026-12-04T03:00:00.000Z",
+      "validUntil": "2026-12-04T04:00:00.000Z"
+    }
+  ]
+}
+```
+
+For example, evaluate the synthetic pair at `2026-12-04T03:45:00.000Z`. Use canonical UTC timestamps with milliseconds. Require a stock review at or before approval and approval at or before evaluation; evaluation must be strictly before both the snapshot and relevant offer deadlines. These are explicit review decisions, not a built-in freshness duration. Positive quantity supports `in_stock`; confirmed zero supports `sold_out`; unknown or stale offers must be omitted from the candidate, not marketed as available or converted to sold out. Quantity and review evidence stay in the private approval input, not the validated public candidate.
+
+A product represents exactly one verified edition, with independently identified `single_book` offers. Do not reuse IDs or slugs or include sets, ambiguous units, or private fields. Optional public metadata is limited to original title, publisher, publishing partner, translator, edition label, publication year, ISBN, and plain-text description. Use the neutral cover or the exact approved synthetic artwork token with alt text. No remote URL or private content-source reference is accepted as a cover. The result is a validation decision, not proof of content rights, publication, or live stock. Structural checks cannot establish the truth of a sale-unit claim or detect every sensitive detail in otherwise valid prose. Review all display text and confirm the actual sale unit before approving a candidate.
+
+The future sequence is **private intake → owner review → public candidate → separate publication approval → controlled activation → withdrawal or approved replacement**. A future loader must fail closed for missing, invalid, withdrawn, or expired approved data; it must not fall back to fictional listings or an unapproved older snapshot. This batch adds no loader or activation and withdrawal mechanism.
 
 ## Next decision
 
