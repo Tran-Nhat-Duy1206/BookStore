@@ -10,11 +10,28 @@ import { fileURLToPath } from "node:url";
 import {
   evaluateReleaseConfig,
   releaseHost,
+  realCatalogSettings,
   type ReleaseEnvironment,
 } from "../src/server/release-config.js";
 
 const entry = fileURLToPath(import.meta.url);
 const projectRoot = fileURLToPath(new URL("../", import.meta.url));
+
+// In the child only, let the installed Next loader resolve the production
+// dotenv layers while the three real-mode keys are masked. Then make the keys
+// absent (not merely empty) for the app. Next's subsequent non-forced load
+// reuses this result; unrelated dotenv settings still reach the child.
+const isolateFixtureEnvironment = `data:text/javascript;base64,${Buffer.from(
+  `import { createRequire } from "node:module";
+import { realpathSync } from "node:fs";
+const { loadEnvConfig, updateInitialEnv } = createRequire(realpathSync(process.argv[1]))("@next/env");
+loadEnvConfig(process.cwd(), false);
+updateInitialEnv(Object.fromEntries(${JSON.stringify(realCatalogSettings)}.map(key => [key, undefined])));
+for (const key of Object.keys(process.env)) {
+  if (${JSON.stringify(realCatalogSettings)}.includes(key.toUpperCase())) delete process.env[key];
+}
+process.env.__NEXT_PROCESSED_ENV = "true";`,
+).toString("base64")}`;
 
 type LaunchOptions = {
   root?: string;
@@ -160,7 +177,16 @@ export async function runRelease(
     const launch = options.spawnChild ?? spawn;
     const child = launch(
       process.execPath,
-      [cli, "start", "--hostname", releaseHost, "--port", String(port)],
+      [
+        "--import",
+        isolateFixtureEnvironment,
+        cli,
+        "start",
+        "--hostname",
+        releaseHost,
+        "--port",
+        String(port),
+      ],
       {
         cwd: root,
         env,
