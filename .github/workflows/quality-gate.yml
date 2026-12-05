@@ -564,8 +564,11 @@ jobs:
           historical_dependencies=c6739f9dfeca14ef0e90461fca6188a4aa431263
           # Pin all dependency inputs to the independently reviewed dependency-only
           # successor, not to the candidate under test or a moving ref.
-          reviewed_dependencies=6a6e3283a0946f5fddf07c7e2419150c5d5c8305
+          previous_reviewed_dependencies=6a6e3283a0946f5fddf07c7e2419150c5d5c8305
+          reviewed_dependencies=a4cd84469103e6fc3eccaf38016c8a70434a6103
           test "$(git rev-parse --verify "$reviewed_dependencies^{commit}")" = "$reviewed_dependencies"
+          git merge-base --is-ancestor "$historical_dependencies" "$previous_reviewed_dependencies"
+          git merge-base --is-ancestor "$previous_reviewed_dependencies" "$reviewed_dependencies"
           git merge-base --is-ancestor "$historical_dependencies" "$reviewed_dependencies"
           git merge-base --is-ancestor "$historical_dependencies" HEAD
           git merge-base --is-ancestor "$reviewed_dependencies" HEAD
