@@ -1,4 +1,9 @@
 export const releaseHost = "127.0.0.1";
+export const realCatalogSettings = [
+  "REAL_CATALOG_ENABLED",
+  "REAL_CATALOG_SELECTION_DIR",
+  "REAL_CATALOG_PUBLIC_KEY_PATH",
+] as const;
 const databaseSettings = [
   "DATABASE_URL",
   "TEST_DATABASE_URL",
@@ -68,6 +73,8 @@ export function evaluateReleaseConfig(
   const controlled = new Set<string>([
     "DATA_SOURCE",
     ...databaseSettings,
+    ...realCatalogSettings,
+    "__NEXT_PROCESSED_ENV",
     "NODE_ENV",
     "NODE_OPTIONS",
     "NODE_PATH",
@@ -91,6 +98,9 @@ export function evaluateReleaseConfig(
         DATABASE_URL: "",
         TEST_DATABASE_URL: "",
         BOOKSTORE_LOCAL_DB_READS: "",
+        // Block lower-priority dotenv values before the child preload removes
+        // these keys entirely. The real-mode resolver treats empty as present.
+        ...Object.fromEntries(realCatalogSettings.map((key) => [key, ""])),
         NODE_ENV: "production",
       },
     },

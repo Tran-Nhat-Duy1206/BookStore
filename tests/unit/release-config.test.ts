@@ -15,6 +15,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { runRelease } from "../../scripts/start-release";
 import {
   evaluateReleaseConfig,
+  realCatalogSettings,
   type ReleaseEnvironment,
 } from "../../src/server/release-config";
 
@@ -111,9 +112,15 @@ function noChild() {
   });
 }
 
+const maskedReal = {
+  REAL_CATALOG_ENABLED: "",
+  REAL_CATALOG_SELECTION_DIR: "",
+  REAL_CATALOG_PUBLIC_KEY_PATH: "",
+};
 const sanitizedChild = {
   DATA_SOURCE: "fixture",
   ...blankDatabase,
+  ...maskedReal,
   NODE_ENV: "production",
 };
 
@@ -457,6 +464,41 @@ function assertNodeSucceeded(result: SpawnSyncReturns<string>) {
 }
 
 describe("release launch and actual process boundaries", () => {
+  it.each([
+    {},
+    { REAL_CATALOG_ENABLED: "1" },
+    { REAL_CATALOG_ENABLED: "" },
+    { REAL_CATALOG_ENABLED: "0" },
+    { REAL_CATALOG_ENABLED: " malformed " },
+    { REAL_CATALOG_SELECTION_DIR: blocked },
+    { REAL_CATALOG_PUBLIC_KEY_PATH: blocked },
+    {
+      REAL_CATALOG_ENABLED: "1",
+      REAL_CATALOG_SELECTION_DIR: blocked,
+      REAL_CATALOG_PUBLIC_KEY_PATH: blocked,
+    },
+    {
+      real_catalog_enabled: "1",
+      real_catalog_selection_dir: blocked,
+      real_catalog_public_key_path: blocked,
+    },
+  ])("masks real settings for the fixture child: %j", (settings) => {
+    const inherited = Object.freeze({
+      ...fixture,
+      ...settings,
+      RELEASE_KEEP: "kept",
+    });
+    expect(evaluateReleaseConfig(demo, inherited)).toEqual({
+      ok: true,
+      config: { port: 3001, env: { ...sanitizedChild, RELEASE_KEEP: "kept" } },
+    });
+    expect(inherited).toEqual({
+      ...fixture,
+      ...settings,
+      RELEASE_KEEP: "kept",
+    });
+  });
+
   it("passes exact loopback argv and keeps actual Next dotenv inputs inert", async () => {
     await withRoot(async (root) => {
       await writeFixtureFiles(root, {
@@ -465,7 +507,7 @@ describe("release launch and actual process boundaries", () => {
         ".env.local": "TEST_DATABASE_URL=dotenv-test-db-sentinel\n",
         ".env.production": "DATABASE_URL=dotenv-base-db-sentinel\n",
         ".env.production.local":
-          "DATA_SOURCE=database\nDATABASE_URL=dotenv-production-db-sentinel\nRELEASE_DOTENV_PROBE=loaded\n",
+          "DATA_SOURCE=database\nDATABASE_URL=dotenv-production-db-sentinel\nRELEASE_DOTENV_PROBE=loaded\nREAL_CATALOG_ENABLED=1\nREAL_CATALOG_SELECTION_DIR=dotenv-not-opened\nREAL_CATALOG_PUBLIC_KEY_PATH=dotenv-key-not-opened\n",
       });
       const inherited = Object.freeze({
         ...systemEnv,
@@ -480,6 +522,10 @@ describe("release launch and actual process boundaries", () => {
         HOSTNAME: "0.0.0.0",
         __NEXT_PRIVATE_STANDALONE_CONFIG: blocked,
         RELEASE_TEST_MARKER: "kept",
+        REAL_CATALOG_ENABLED: "0",
+        REAL_CATALOG_SELECTION_DIR: blocked,
+        real_catalog_public_key_path: blocked,
+        __NEXT_PROCESSED_ENV: "blocked",
       });
       const { spawnChild } = syntheticChild((child) =>
         child.emit("close", 0, null),
@@ -501,6 +547,8 @@ describe("release launch and actual process boundaries", () => {
       expect(spawnChild).toHaveBeenCalledExactlyOnceWith(
         process.execPath,
         [
+          "--import",
+          expect.stringMatching(/^data:text\/javascript;base64,/u),
           join(root, nextBin),
           "start",
           "--hostname",
@@ -517,15 +565,21 @@ describe("release launch and actual process boundaries", () => {
         requireFromTest.resolve("next/package.json"),
       );
       const probe = `
-        const { loadEnvConfig } = require(process.argv[1]);
+        const { loadEnvConfig } = require(process.argv[2]);
         loadEnvConfig(process.cwd(), false);
-        const keys = ["DATA_SOURCE", "DATABASE_URL", "TEST_DATABASE_URL", "BOOKSTORE_LOCAL_DB_READS", "RELEASE_DOTENV_PROBE"];
+        const keys = ["DATA_SOURCE", "DATABASE_URL", "TEST_DATABASE_URL", "BOOKSTORE_LOCAL_DB_READS", "RELEASE_DOTENV_PROBE", ...${JSON.stringify(realCatalogSettings)}];
         process.stdout.write(JSON.stringify(Object.fromEntries(keys.map(key => [key, process.env[key]]))));
       `;
-      function readNextEnv(env: SpawnOptions["env"]) {
+      function readNextEnv(env: SpawnOptions["env"], preload: string[] = []) {
         const result = spawnSync(
           process.execPath,
-          ["-e", probe, nextRequire.resolve("@next/env")],
+          [
+            ...preload,
+            "-e",
+            probe,
+            join(process.cwd(), nextBin),
+            nextRequire.resolve("@next/env"),
+          ],
           {
             cwd: root,
             env,
@@ -545,8 +599,12 @@ describe("release launch and actual process boundaries", () => {
         TEST_DATABASE_URL: "dotenv-test-db-sentinel",
         BOOKSTORE_LOCAL_DB_READS: "1",
         RELEASE_DOTENV_PROBE: "loaded",
+        REAL_CATALOG_ENABLED: "1",
+        REAL_CATALOG_SELECTION_DIR: "dotenv-not-opened",
+        REAL_CATALOG_PUBLIC_KEY_PATH: "dotenv-key-not-opened",
       });
-      expect(readNextEnv(spawnChild.mock.calls[0][2].env)).toEqual({
+      const [, argv, options] = spawnChild.mock.calls[0];
+      expect(readNextEnv(options.env, argv.slice(0, 2))).toEqual({
         ...fixture,
         ...blankDatabase,
         RELEASE_DOTENV_PROBE: "loaded",

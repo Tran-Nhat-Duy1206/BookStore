@@ -11,13 +11,21 @@ import { BookCover } from "@/components/book-cover";
 import { BookTilt } from "@/components/motion";
 import { AddToCart, WishlistButton } from "@/components/demo-state";
 import { BookGrid, SectionHeading, ReleaseBadge } from "@/components/cards";
+import { RealCatalogEdition } from "@/components/real-catalog";
+import {
+  readRealCatalog,
+  resolveStorefrontMode,
+} from "@/modules/catalog-publication/real-source";
 export async function generateMetadata({
   params,
 }: {
   params: Promise<{ slug: string }>;
 }) {
-  const { books } = await readCatalog();
   const { slug } = await params;
+  if (resolveStorefrontMode() !== "legacy") {
+    return { title: "Thông tin ấn bản" };
+  }
+  const { books } = await readCatalog();
   const b = books.find((b) => b.slug === slug);
   return { title: b?.title || "Không tìm thấy sách" };
 }
@@ -28,8 +36,17 @@ export default async function ProductPage({
   params: Promise<{ slug: string }>;
   searchParams: Promise<FilterParams>;
 }) {
-  const { books, categories, series } = await readCatalog();
   const { slug } = await params;
+  if (resolveStorefrontMode() !== "legacy") {
+    const result = await readRealCatalog();
+    if (!result.ok) notFound();
+    const product = result.snapshot.products.find(
+      (entry) => entry.slug === slug,
+    );
+    if (!product) notFound();
+    return <RealCatalogEdition product={product} />;
+  }
+  const { books, categories, series } = await readCatalog();
   const book = books.find((b) => b.slug === slug);
   if (!book) notFound();
   const catalogSuffix = catalogFilterSuffix(

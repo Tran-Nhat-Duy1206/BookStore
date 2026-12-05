@@ -8,12 +8,34 @@ import {
 } from "@/modules/catalog/filter-url";
 import { discoverBooks, discoverSeries } from "@/modules/catalog/search";
 import { BookGrid, SeriesCard } from "@/components/cards";
-export const metadata = { title: "Kệ sách minh họa" };
+import { RealCatalogIndex } from "@/components/real-catalog";
+import {
+  readRealCatalog,
+  resolveStorefrontMode,
+} from "@/modules/catalog-publication/real-source";
+
+export function generateMetadata() {
+  return {
+    title:
+      resolveStorefrontMode() === "legacy"
+        ? "Kệ sách minh họa"
+        : "Danh mục sách",
+  };
+}
 export default async function Catalog({
   searchParams,
 }: {
   searchParams: Promise<FilterParams>;
 }) {
+  if (resolveStorefrontMode() !== "legacy") {
+    const result = await readRealCatalog();
+    return (
+      <RealCatalogIndex
+        snapshot={result.ok ? result.snapshot : undefined}
+        filters={await searchParams}
+      />
+    );
+  }
   const { books, categories, series } = await readCatalog();
   const filters = readCatalogFilters(await searchParams, categories);
   const { q, category, sort } = filters;
